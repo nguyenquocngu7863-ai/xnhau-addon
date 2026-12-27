@@ -29,17 +29,50 @@ export function cdnUrl(url, { rw = true } = {}) {
   } catch { return url; }
 }
 
+// Ghi chú: Node fetch (undici) tự thêm `Accept-Language: *` → CDN JavGuru (maxstream,
+// tnmr) trả 403. Dùng node:https với header tường minh để tránh header lạ đó.
+import http from 'node:http';
+import https from 'node:https';
+
+function rawGet(url, headers, timeout, redirect = 'follow', maxHops = 5) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const go = (u, hops) => {
+      let parsed;
+      try { parsed = new URL(u); } catch { return finish({ status: 0, text: '', url: u, headers: new Map() }); }
+      const lib = parsed.protocol === 'http:' ? http : https;
+      const req = lib.request({
+        hostname: parsed.hostname, port: parsed.port || undefined,
+        path: parsed.pathname + parsed.search, method: 'GET', headers,
+        servername: parsed.hostname, timeout
+      }, (res) => {
+        if (redirect === 'follow' && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hops < maxHops) {
+          res.resume();
+          return go(new URL(res.headers.location, u).toString(), hops + 1);
+        }
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => finish({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8'), url: u, headers: res.headers }));
+      });
+      req.on('timeout', () => { req.destroy(); finish({ status: 0, text: '', url: u, headers: {} }); });
+      req.on('error', () => finish({ status: 0, text: '', url: u, headers: {} }));
+      req.end();
+    };
+    go(url, 0);
+  });
+}
+
 async function curlGet(url, { referer = REF, timeout = 15000, redirect = 'follow', headers = {} } = {}) {
   const h = {
     'User-Agent': UA,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.9',
+    'Connection': 'close',
     ...headers
   };
   if (referer) h['Referer'] = referer;
-  const res = await fetch(url, { headers: h, redirect, signal: AbortSignal.timeout(timeout) });
-  const text = await res.text();
-  return { status: res.status, text, url: res.url, headers: res.headers };
+  const r = await rawGet(url, h, timeout, redirect);
+  return { status: r.status, text: r.text, url: r.url, headers: { get: (k) => r.headers && r.headers[String(k).toLowerCase()] || null } };
 }
 
 // GET có retry (JavGuru gateway hay trả 520 hoặc rỗng).
@@ -257,21 +290,35 @@ function isDeadPlayer(html) {
 }
 
 // DoodStream: embed → pass_md5 → direct mp4 (cần Referer embed).
+// DoodStream (Cloudflare) chặn fingerprint Node TLS → 403/301 loop; gọi curl binary.
+import { execFileSync } from 'node:child_process';
+function curlText(url, headers = {}, timeout = 8) {
+  const args = ['-s', '-m', String(timeout), '-L', '-A', UA, '-w', '\n__STATUS__%{http_code} %{url_effective}'];
+  for (const [k, v] of Object.entries(headers)) { if (v) args.push('-H', `${k}: ${v}`); }
+  args.push('--', url);
+  try {
+    const out = execFileSync('curl', args, { encoding: 'utf8', maxBuffer: 16e6 });
+    const at = out.lastIndexOf('\n__STATUS__');
+    const body = at >= 0 ? out.slice(0, at) : out;
+    const meta = at >= 0 ? out.slice(at + 11).trim().split(' ') : ['0', url];
+    return { status: parseInt(meta[0], 10) || 0, finalUrl: meta[1] || url, text: body };
+  } catch { return null; }
+}
+
 export async function doodSource(embedUrl, referer = REF, body = null) {
   let html = body, finalUrl = embedUrl;
   if (!html || !html.includes('pass_md5')) {
-    try {
-      const r = await curlGet(embedUrl, { referer: referer || REF, timeout: 10000 });
-      html = r.text; finalUrl = r.url || embedUrl;
-    } catch (e) { return null; }
+    const r = curlText(embedUrl, { Referer: referer || REF }, 7);
+    if (!r) return null;
+    html = r.text; finalUrl = r.finalUrl || embedUrl;
   }
   const m = (html || '').match(/(pass_md5\/[A-Za-z0-9_\-]+\/[A-Za-z0-9]+)/);
   if (!m) return null;
   const at = finalUrl.indexOf('/e/');
   if (at < 8) return null;
   const baseUrl = finalUrl.slice(0, at);
-  let src = await fetchHtml(`${baseUrl}/${m[1]}?referer=jav.guru`, '', 3, 8000);
-  src = (src || '').trim();
+  const pr = curlText(`${baseUrl}/${m[1]}?referer=jav.guru`, { Referer: finalUrl }, 7);
+  let src = (pr && pr.text || '').trim();
   if (!/^https?:\/\//i.test(src)) return null;
   const token = m[1].split('/').pop();
   const expiry = Date.now();
@@ -353,12 +400,18 @@ export async function chromeResolve(pageUrl, referer = REF, mode = 'jc') {
 // Resolve xong vẫn phải chơi được từ máy client: playlist (master → variant → segment
 // đầu tiên) phải trả 200. 200 trực tiếp = client tự tải; 200 qua relay = client tải qua worker.
 async function fetchOk(url, ref = null) {
-  try {
-    const h = { 'User-Agent': UA, Accept: '*/*' };
-    if (ref) h['Referer'] = ref;
-    const r = await fetch(url, { headers: h, signal: AbortSignal.timeout(6000) });
-    return r.status === 200 ? await r.text() : null;
-  } catch { return null; }
+  const h = { 'User-Agent': UA, Accept: '*/*', Connection: 'close' };
+  if (ref) h['Referer'] = ref;
+  const r = await rawGet(url, h, 4500, 'follow');
+  return r.status === 200 ? r.text : null;
+}
+
+// Segment đầu tiên tải được: GET Range 0-1023 (nhanh, không tải cả MB).
+async function segOk(url, ref = null) {
+  const h = { 'User-Agent': UA, Accept: '*/*', Range: 'bytes=0-1023', Connection: 'close' };
+  if (ref) h['Referer'] = ref;
+  const r = await rawGet(url, h, 4500, 'follow');
+  return r.status === 200 || r.status === 206;
 }
 
 async function playlistUsable(url, ref = null) {
@@ -375,7 +428,7 @@ async function playlistUsable(url, ref = null) {
     if (seg) {
       let su = seg;
       if (!/^https?:\/\//i.test(su)) su = sub.slice(0, sub.lastIndexOf('/') + 1) + su.replace(/^\/+/, '');
-      if (!(await fetchOk(su, ref))) return false;
+      if (!(await segOk(su, ref))) return false;
     }
     return true;
   }
@@ -383,7 +436,7 @@ async function playlistUsable(url, ref = null) {
   if (seg) {
     let su = seg;
     if (!/^https?:\/\//i.test(su)) su = dir + su.replace(/^\/+/, '');
-    if (!(await fetchOk(su, ref))) return false;
+    if (!(await segOk(su, ref))) return false;
   }
   return true;
 }
@@ -409,8 +462,13 @@ export async function resolveServer(server, { useChrome = true } = {}) {
   const mediaRef = srvRef;
 
   if (isDd) {
-    const hop = await curlGet(server.gateway, { referer: REF, timeout: 10000 });
-    const dood = await doodSource(hop.url || server.gateway, REF, hop.text);
+    // gateway 302 → embed `<mirror>/e/<id>` (host đổi theo lần). Dùng relay __nf=1 để tự
+    // đọc Location — follow qua worker sẽ mất host embed.
+    const hop = await curlGet(relay(server.gateway) + (relay(server.gateway).includes('?') ? '&' : '?') + '__nf=1', { referer: REF, timeout: 6000, redirect: 'manual' });
+    const loc = hop.headers.get('location') || '';
+    const embed = /^https?:\/\//i.test(loc) ? loc : (hop.url || server.gateway);
+    if (!/\/e\//.test(embed)) return [];
+    const dood = await doodSource(embed, REF, null);
     if (!dood) return [];
     return [{ url: dood.url, label: 'Stream', referer: dood.referer, kind: 'mp4' }];
   }
@@ -425,7 +483,7 @@ export async function resolveServer(server, { useChrome = true } = {}) {
   }
 
   // Fetch player page (may be 520 / rỗng → retry)
-  const player = await fetchHtml(relay(server.gateway), '', isSb ? 5 : 3, 7000);
+  const player = await fetchHtml(relay(server.gateway), '', isSb ? 2 : 2, 5500);
   if (!player || isDeadPlayer(player)) return [];
 
   if (player.includes('_juicycodes(')) {
@@ -480,9 +538,10 @@ export async function resolveServer(server, { useChrome = true } = {}) {
   const probed = await Promise.all(links.map(async (cand) => {
     const r = await masterVariantsRaw(cand, mediaRef);
     if (!r || !r.items.length) return null;
-    for (const x of r.items) {
-      if (await playlistUsable(x.url, mediaRef)) return { usable: true, item: x };
-    }
+    // Thử các variant (cao → thấp) song song: variant nào verify full chuỗi 200 thì lấy.
+    const checks = await Promise.all(r.items.map(async (x, i) => ({ x, i, ok: await playlistUsable(x.url, mediaRef) })));
+    const okSet = checks.filter(c => c.ok).sort((a, b) => a.i - b.i);
+    if (okSet.length) return { usable: true, item: okSet[0].x };
     return { usable: false, item: r.items[0] };
   }));
   const ok = probed.find(p => p && p.usable);
