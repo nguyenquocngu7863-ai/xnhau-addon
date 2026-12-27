@@ -141,6 +141,7 @@ async function handlePm(req, res, url) {
   const headers = { 'User-Agent': req.headers['user-agent'] || 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36' };
   if (req.headers['range']) headers['Range'] = req.headers['range'];
   if (ref) headers['Referer'] = ref;
+  else if (/maxstream/i.test(new URL(target).hostname)) headers['Referer'] = 'https://maxstream.org/';
   let up;
   try {
     up = await fetch(target, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
