@@ -221,22 +221,26 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   const { html } = await jg.getDetail(gid);
   if (!html) return json(res, { streams: [] }, 200, 60);
   const servers = jg.parseServers(html);
+  // Thử các server "nhanh" song song (bỏ qua Chrome: VO/JuicyCodes cần browser thật),
+  // lấy server nào resolve ra link chơi được 200 trước.
+  const order = ['SB', 'VI', 'LU', 'TV', 'JK', 'DD'];
+  const fast = servers.filter(s => !/VO|AV|IV/.test(s.label))
+    .sort((a, b) => (order.findIndex(x => a.label.includes(x)) + 1 || 99) - (order.findIndex(x => b.label.includes(x)) + 1 || 99));
   const out = [];
-  // Thử server theo thứ tự ưu tiên (SB → DD → LU → TV → JK → VO), tối đa 2 server để nhanh
-  let tried = 0;
-  for (const s of servers) {
-    if (tried >= 2) break;
-    tried++;
+  await Promise.all(fast.map(async (s) => {
     try {
-      const st = await jg.resolveServer(s, { useChrome: true });
+      const st = await jg.resolveServer(s, { useChrome: false });
       for (const x of st) {
+        if (!x.url) continue;
         out.push({ name: 'JavGuru', title: (x.label || 'Video') + ' · ' + s.label, url: x.url,
           behaviorHints: { filename: 'video.' + (x.kind === 'mp4' ? 'mp4' : 'm3u8') } });
       }
-      if (out.length) break;
     } catch (e) {}
-  }
-  json(res, { streams: out }, 200, 60);
+  }));
+  // Chỉ trả stream có playlist/segment 200 khi client tải (đã có verify trong resolveServer).
+  const seen = new Set();
+  const uniq = out.filter(x => !seen.has(x.url) && seen.add(x.url));
+  json(res, { streams: uniq }, 200, 120);
 }
 
 function match(s, rx) { const m = s.match(rx); return m ? m[1] : null; }

@@ -18,6 +18,17 @@ export function relay(url) {
   } catch { return url; }
 }
 
+// URL media CDN: host nào relay được thì đi qua worker kèm __rw=1 (playlist + segment
+// đều về worker; IP data-center/Vercel bị CDN 403 nên bắt buộc qua relay).
+export function cdnUrl(url, { rw = true } = {}) {
+  if (!url || !/^https?:\/\//i.test(url)) return url;
+  if (url.startsWith(RELAY_BASE)) return url;
+  try {
+    const u = new URL(url);
+    return `${RELAY_BASE}/${u.hostname}${u.pathname}${u.search}${rw ? (u.search ? '&' : '?') + '__rw=1' : ''}`;
+  } catch { return url; }
+}
+
 async function curlGet(url, { referer = REF, timeout = 15000, redirect = 'follow', headers = {} } = {}) {
   const h = {
     'User-Agent': UA,
@@ -339,40 +350,82 @@ export async function chromeResolve(pageUrl, referer = REF, mode = 'jc') {
 
 // Resolve streams cho 1 server (gateway, label, kind).
 // Kết quả: [{ url, label, referer }] (đã tách variant nếu master 2 level).
+// Resolve xong vẫn phải chơi được từ máy client: playlist (master → variant → segment
+// đầu tiên) phải trả 200. 200 trực tiếp = client tự tải; 200 qua relay = client tải qua worker.
+async function fetchOk(url) {
+  try {
+    const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: '*/*' }, signal: AbortSignal.timeout(6000) });
+    return r.status === 200 ? await r.text() : null;
+  } catch { return null; }
+}
+
+async function playlistUsable(url) {
+  const t = await fetchOk(url);
+  if (!t || !t.includes('#EXT')) return false;
+  const dir = url.slice(0, url.lastIndexOf('/') + 1);
+  const m = t.match(/#EXT-X-STREAM-INF:[^\r\n]*\r?\n\s*(\S+)/i);
+  if (m) {
+    let sub = m[1].trim();
+    if (!/^https?:\/\//i.test(sub)) sub = dir + sub.replace(/^\/+/, '');
+    const st = await fetchOk(sub);
+    if (!st || !st.includes('#EXT')) return false;
+    const seg = firstSegment(st);
+    if (seg) {
+      let su = seg;
+      if (!/^https?:\/\//i.test(su)) su = sub.slice(0, sub.lastIndexOf('/') + 1) + su.replace(/^\/+/, '');
+      if (!(await fetchOk(su))) return false;
+    }
+    return true;
+  }
+  const seg = firstSegment(t);
+  if (seg) {
+    let su = seg;
+    if (!/^https?:\/\//i.test(su)) su = dir + su.replace(/^\/+/, '');
+    if (!(await fetchOk(su))) return false;
+  }
+  return true;
+}
+
+function firstSegment(playlist) {
+  for (const line of playlist.split(/\r?\n/)) {
+    const l = line.trim();
+    if (l && !l.startsWith('#')) return l;
+  }
+  return null;
+}
+
 export async function resolveServer(server, { useChrome = true } = {}) {
-  const gatewayRaw = relay(server.gateway);
   const label = server.label || '';
   const lb = label.toUpperCase();
   const isVo = lb.includes('VO');
   const isDd = lb.includes('DD');
   const isSb = lb.includes('SB');
+  const isJk = lb.includes('JK');
+  const mediaRef = isJk ? 'https://maxstream.org/' : null;
 
   if (isDd) {
-    const hop = await curlGet(gatewayRaw, { referer: REF, timeout: 10000 });
-    const dood = await doodSource(hop.url || gatewayRaw, REF, hop.text);
+    const hop = await curlGet(server.gateway, { referer: REF, timeout: 10000 });
+    const dood = await doodSource(hop.url || server.gateway, REF, hop.text);
     if (!dood) return [];
     return [{ url: dood.url, label: 'Stream', referer: dood.referer, kind: 'mp4' }];
   }
 
   if (isVo) {
     if (!useChrome) return [];
-    // gateway 302 → embed URL cần follow redirect. fetch với redirect manual? dùng follow:
     let finalUrl = server.gateway;
-    try { const r = await curlGet(server.gateway, { referer: REF, timeout: 10000, redirect: 'manual' }); finalUrl = r.headers.get('location') || finalUrl; } catch {}
+    try { const r = await curlGet(relay(server.gateway) + '&__nf=1', { referer: REF, timeout: 10000, redirect: 'manual' }); finalUrl = r.headers.get('location') || finalUrl; } catch {}
     const r = await chromeResolve(finalUrl, REF, 'vo');
     if (!r.file) return [];
     return [{ url: r.file, label: /\.mp4/i.test(r.file) ? 'MP4' : 'HLS', kind: /\.mp4/i.test(r.file) ? 'mp4' : 'hls' }];
   }
 
-  // Fetch player page (may be 520 → retry)
-  const player = await fetchHtml(gatewayRaw, '', isSb ? 5 : 3, 6000);
+  // Fetch player page (may be 520 / rỗng → retry)
+  const player = await fetchHtml(relay(server.gateway), '', isSb ? 5 : 3, 7000);
   if (!player || isDeadPlayer(player)) return [];
 
   if (player.includes('_juicycodes(')) {
-    // JuicyCodes: cần Chrome thật (base ở gateway real URL: tránh relay đã follow, dùng page
-    // gateway follow redirect: ở đây gateway = /searcho/?gr=.., curl đã 302 sang embed — dùng url cuối)
     if (!useChrome) return [];
-    const r = await chromeResolve(gatewayRaw, REF, 'jc');
+    const r = await chromeResolve(relay(server.gateway), REF, 'jc');
     if (!r.file) return [];
     return [{ url: r.file, label: /\.mp4/i.test(r.file) ? 'MP4' : 'HLS', kind: /\.mp4/i.test(r.file) ? 'mp4' : 'hls' }];
   }
@@ -397,35 +450,45 @@ export async function resolveServer(server, { useChrome = true } = {}) {
       const su = txt.match(/"streaming_url"\s*:\s*"([^"]+)"/);
       if (!su) return [];
       const stream = JSON.parse('"' + su[1] + '"');
-      const ref = origin + '/';
-      const variants = await masterVariants(stream, ref);
-      if (variants.length) return variants.map(v => ({ url: v.url, label: v.label, referer: ref, kind: 'hls' }));
-      return [{ url: stream, label: 'HLS', referer: ref, kind: 'hls' }];
+      const variants = await masterVariants(stream, origin + '/');
+      if (variants.length) return variants;
+      return [{ url: stream, label: 'HLS', kind: 'hls' }];
     } catch (e) { return []; }
   }
 
   const packed = unpack(player);
-  let jsFile = packed ? playerJsFile(packed) : null;
   let links = [];
   if (isSb && packed) {
-    const host = await sbHost(gatewayRaw);
+    const host = await sbHost(relay(server.gateway));
     links = sbLinks(packed, host);
   }
-  if (!links.length && jsFile) links = [jsFile];
+  if (!links.length) {
+    const jsFile = packed ? playerJsFile(packed) : null;
+    if (jsFile) links = [jsFile];
+  }
   if (!links.length) links = streamUrls(player);
   if (!links.length) return [];
 
-  if (links.length > 1 || isSb) {
-    for (const cand of links) {
-      const variants = await masterVariants(cand, REF);
-      if (variants.length) return variants.map(v => ({ url: v.url, label: v.label, referer: null, kind: 'hls' }));
+  // Probe từng candidate (song song): variant chất lượng cao trước, rồi tới chính master.
+  // Giữ kết quả ĐẦU TIÊN đã verify đủ chuỗi (master→variant→segment 200); không có thì
+  // lấy link đầu tiên còn sống (master) để app thử.
+  const probed = await Promise.all(links.map(async (cand) => {
+    const r = await masterVariantsRaw(cand, mediaRef);
+    if (!r || !r.items.length) return null;
+    for (const x of r.items) {
+      if (await playlistUsable(x.url)) return { usable: true, item: x };
     }
-    if (isSb) return [];
+    return { usable: false, item: r.items[0] };
+  }));
+  const ok = probed.find(p => p && p.usable);
+  if (ok) return [ok.item];
+  const alive = probed.find(Boolean);
+  if (alive) return [alive.item];
+  if (links.length === 1) {
+    const isMp4 = /\.mp4(\?|$)/i.test(links[0]);
+    return [{ url: links[0], label: isMp4 ? 'MP4' : 'HLS', kind: isMp4 ? 'mp4' : 'hls' }];
   }
-  const variants = await masterVariants(links[0], REF);
-  if (variants.length) return variants.map(v => ({ url: v.url, label: v.label, referer: null, kind: 'hls' }));
-  const isMp4 = /\.mp4(\?|$)/i.test(links[0]);
-  return [{ url: links[0], label: isMp4 ? 'MP4' : 'HLS', referer: null, kind: isMp4 ? 'mp4' : 'hls' }];
+  return [];
 }
 
 function sbLinks(src, playerHost) {
@@ -454,24 +517,34 @@ async function sbHost(gateway) {
   } catch { return null; }
 }
 
+// Trả { items, viaRelay } — items = variant (hoặc chính master nếu media playlist 1 level).
+async function masterVariantsRaw(master, referer = REF, max = 3) {
+  let url = master, viaRelay = false;
+  let r = await curlGet(url, { referer, timeout: 6000 }).catch(() => null);
+  if (!r || r.status !== 200 || !r.text) {
+    url = cdnUrl(master); viaRelay = true;
+    r = await curlGet(url, { referer, timeout: 8000 }).catch(() => null);
+  }
+  if (!r || r.status !== 200 || !r.text || !r.text.includes('#EXT')) return null;
+  const found = [];
+  const rx = /#EXT-X-STREAM-INF:([^\r\n]*)\r?\n\s*(\S+)/gi;
+  let m;
+  const dir = master.slice(0, master.lastIndexOf('/') + 1);
+  while ((m = rx.exec(r.text))) {
+    const px = m[1].match(/RESOLUTION=\d+x(\d+)/i);
+    let u = m[2].trim();
+    if (!/^https?:\/\//i.test(u)) u = dir + u.replace(/^\/+/, '');
+    found.push({ px: px ? parseInt(px[1], 10) : 0, url: u });
+  }
+  if (!found.length) return { items: [{ url, label: 'HLS', kind: 'hls' }], viaRelay };
+  const items = found.sort((a, b) => b.px - a.px).slice(0, max)
+    .map(x => ({ url: viaRelay ? cdnUrl(x.url) : x.url, label: x.px ? x.px + 'p' : 'HLS', kind: 'hls' }));
+  return { items, viaRelay };
+}
+
 export async function masterVariants(master, referer = REF, max = 3) {
-  try {
-    const r = await curlGet(master, { referer, timeout: 8000 });
-    if (r.status !== 200 || !r.text) return [];
-    const found = [];
-    const rx = /#EXT-X-STREAM-INF:([^\r\n]*)\r?\n\s*(\S+)/gi;
-    let m;
-    const dir = master.slice(0, master.lastIndexOf('/') + 1);
-    while ((m = rx.exec(r.text))) {
-      const px = m[1].match(/RESOLUTION=\d+x(\d+)/i);
-      let u = m[2].trim();
-      if (!/^https?:\/\//i.test(u)) u = dir + u.replace(/^\/+/, '');
-      found.push({ px: px ? parseInt(px[1], 10) : 0, url: u });
-    }
-    if (!found.length) return [];
-    return found.sort((a, b) => b.px - a.px).slice(0, max)
-      .map(x => ({ url: x.url, label: x.px ? x.px + 'p' : 'HLS' }));
-  } catch { return []; }
+  const r = await masterVariantsRaw(master, referer, max);
+  return r ? r.items : [];
 }
 
 export async function getDetail(id) {
