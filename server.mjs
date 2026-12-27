@@ -276,12 +276,14 @@ export default async function handler(req, res) {
     // Vercel rewrite (/(.*) -> /api/index.js) làm req.url thành /api/index.js, mất path gốc.
     // Vercel gửi header `x-vercel-original-path` (hoặc `x-forwarded-uri`) — dùng nếu có.
     let rawPath = req.url || '/';
-    const origPath = req.headers['x-vercel-original-path'] || req.headers['x-forwarded-uri'] || req.headers['x-invoke-path'] || req.headers['x-original-url'] || req.headers['x-rewrite-url'] || req.headers['x-vercel-path'];
-    if (rawPath === '/api/index.js' || rawPath.startsWith('/api/index.js?')) {
-      let qs = rawPath.includes('?') ? rawPath.slice(rawPath.indexOf('?')) : '';
-      rawPath = (origPath && String(origPath)) || '/' + qs;
-      if (!rawPath.startsWith('/')) rawPath = '/' + rawPath;
-      if (!rawPath.includes('?') && qs) rawPath += qs;
+    // Vercel: query param `__p` do rewrite chèn (xem vercel.json) mang path gốc.
+    {
+      const u0 = new URL(rawPath, `${proto}://${host}`);
+      const p0 = u0.searchParams.get('__p');
+      if (p0) {
+        u0.searchParams.delete('__p');
+        rawPath = '/' + p0.replace(/^\/+/, '') + (u0.search ? u0.search : '');
+      }
     }
     const url = new URL(rawPath, `${proto}://${host}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
