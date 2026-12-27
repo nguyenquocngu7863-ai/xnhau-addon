@@ -325,6 +325,37 @@ export async function doodSource(embedUrl, referer = REF, body = null) {
   return { url: src + (src.includes('?') ? '&' : '?') + `token=${token}&expiry=${expiry}`, referer: baseUrl };
 }
 
+// VOE (server VO): embed chứa <script type="application/json"> bị xáo (ROT13 + token + base64 +
+// XOR-ish shift -3 + reverse). Giải offline, KHÔNG cần Chrome.
+export function decodeVoe(parts) {
+  let str = Array.isArray(parts) ? parts.join('') : String(parts || '');
+  str = str.replace(/[A-Za-z]/g, c => {
+    const k = c.charCodeAt(0);
+    return k >= 65 && k <= 90 ? String.fromCharCode((k - 65 + 13) % 26 + 65)
+         : k >= 97 && k <= 122 ? String.fromCharCode((k - 97 + 13) % 26 + 97) : c;
+  });
+  for (const tok of ['@$', '^^', '~@', '%?', '*~', '!!', '#&']) str = str.split(tok).join('_');
+  str = str.split('_').join('');
+  const b = Buffer.from(str, 'base64').toString('latin1');
+  let o = '';
+  for (let i = 0; i < b.length; i++) o += String.fromCharCode(b.charCodeAt(i) - 3);
+  o = o.split('').reverse().join('');
+  try { return JSON.parse(Buffer.from(o, 'base64').toString('utf8')); } catch { return null; }
+}
+
+export async function decodeVoEmbed(embedUrl, referer = REF) {
+  const html = await fetchHtml(embedUrl, 'application/json', 2, 7000);
+  if (!html) return null;
+  const m = html.match(/<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) return null;
+  try {
+    const parts = JSON.parse(m[1]);
+    const d = decodeVoe(parts);
+    if (!d || !d.source) return null;
+    return { source: d.source, key: d.key || null, fallbacks: d.fallback || [] };
+  } catch { return null; }
+}
+
 // Cloudflare Browser Run /script (Chrome thật trên CDN Cloudflare) để giải JuicyCodes/VO.
 // Trả { file } hoặc { error }.
 export async function chromeResolve(pageUrl, referer = REF, mode = 'jc') {
@@ -474,10 +505,26 @@ export async function resolveServer(server, { useChrome = true } = {}) {
   }
 
   if (isVo) {
+    // gateway 302 → embed `<mirror>/e/<id>`; embed chứa payload JSON đã xáo → giải offline.
+    let embed = '';
+    try {
+      const r = await curlGet(relay(server.gateway) + '&__nf=1', { referer: REF, timeout: 7000, redirect: 'manual' });
+      embed = r.headers.get('location') || '';
+    } catch {}
+    if (!embed) return [];
+    const v = await decodeVoEmbed(embed, REF);
+    if (v && v.source) {
+      const items = await masterVariantsRaw(v.source, null);
+      if (items && items.items.length) {
+        const checked = await Promise.all(items.items.map(async (x, i) => ({ x, i, ok: await playlistUsable(x.url, null) })));
+        const ok = checked.filter(c => c.ok).sort((a, b) => a.i - b.i);
+        if (ok.length) return [ok[0].x];
+        return [];
+      }
+      return [];
+    }
     if (!useChrome) return [];
-    let finalUrl = server.gateway;
-    try { const r = await curlGet(relay(server.gateway) + '&__nf=1', { referer: REF, timeout: 10000, redirect: 'manual' }); finalUrl = r.headers.get('location') || finalUrl; } catch {}
-    const r = await chromeResolve(finalUrl, REF, 'vo');
+    const r = await chromeResolve(embed, REF, 'vo');
     if (!r.file) return [];
     return [{ url: r.file, label: /\.mp4/i.test(r.file) ? 'MP4' : 'HLS', kind: /\.mp4/i.test(r.file) ? 'mp4' : 'hls' }];
   }

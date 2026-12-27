@@ -224,13 +224,14 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   // Thử các server "nhanh" song song (bỏ qua Chrome: VO/JuicyCodes cần browser thật),
   // lấy server nào resolve ra link chơi được 200 trước.
   const order = ['SB', 'VI', 'LU', 'TV', 'JK', 'DD'];
-  const fast = servers.filter(s => !/VO|AV|IV/.test(s.label))
+  // VO giờ giải offline (decodeVoEmbed) không cần Chrome; chỉ bỏ server còn cần Chrome (AV/IV JuicyCodes).
+  const fast = servers.filter(s => !/AV|IV/.test(s.label))
     .sort((a, b) => (order.findIndex(x => a.label.includes(x)) + 1 || 99) - (order.findIndex(x => b.label.includes(x)) + 1 || 99));
   const out = [];
   // Mốc trả: gom trong ~3.5s. Server nào xong trước trả trước (VI ~1.7s, JK/LU ~2.5s);
   // server chậm (SB hay treo 4-10s) không giữ chân cả request.
   let timer;
-  const deadline = new Promise(r => { timer = setTimeout(r, 6500); });
+  const deadline = new Promise(r => { timer = setTimeout(r, 8000); });
   await Promise.race([Promise.all(fast.map(async (s) => {
     try {
       const st = await jg.resolveServer(s, { useChrome: false });
