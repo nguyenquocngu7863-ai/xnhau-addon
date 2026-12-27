@@ -273,7 +273,17 @@ export default async function handler(req, res) {
   try {
     const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
     const proto = req.headers['x-forwarded-proto'] || 'https';
-    const url = new URL(req.url || '/', `${proto}://${host}`);
+    // Vercel rewrite (/(.*) -> /api/index.js) làm req.url thành /api/index.js, mất path gốc.
+    // Vercel gửi header `x-vercel-original-path` (hoặc `x-forwarded-uri`) — dùng nếu có.
+    let rawPath = req.url || '/';
+    const origPath = req.headers['x-vercel-original-path'] || req.headers['x-forwarded-uri'] || req.headers['x-invoke-path'] || req.headers['x-original-url'] || req.headers['x-rewrite-url'] || req.headers['x-vercel-path'];
+    if (rawPath === '/api/index.js' || rawPath.startsWith('/api/index.js?')) {
+      let qs = rawPath.includes('?') ? rawPath.slice(rawPath.indexOf('?')) : '';
+      rawPath = (origPath && String(origPath)) || '/' + qs;
+      if (!rawPath.startsWith('/')) rawPath = '/' + rawPath;
+      if (!rawPath.includes('?') && qs) rawPath += qs;
+    }
+    const url = new URL(rawPath, `${proto}://${host}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
     if (path === '/manifest.json') return json(res, manifest(), 200, 600);
@@ -292,6 +302,8 @@ export default async function handler(req, res) {
     res.statusCode = 404;
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('X-Debug-Url', String(req.url || '').slice(0, 200));
+    res.setHeader('X-Debug-Hdrs', Object.keys(req.headers || {}).filter(k => /x-|forward/.test(k)).join(','));
+    res.setHeader('X-Debug-Orig', String(req.headers['x-vercel-original-path'] || req.headers['x-forwarded-uri'] || '').slice(0, 120));
     res.end('not found');
   } catch (e) {
     res.statusCode = 500;
