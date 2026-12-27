@@ -62,14 +62,14 @@ function manifest() {
         type: 'movie', id: 'javguru', name: 'JavGuru Mới nhất',
         extra: [
           { name: 'search' },
-          { name: 'genre', options: jg.CATEGORIES.map(c => c[1]) },
+          { name: 'genre', options: [...jg.CATEGORIES.map(c => c[1]), ...jg.TOP_TAGS.map(t => 'tag/' + t)] },
           { name: 'skip' }
         ]
       },
       {
         type: 'movie', id: 'javguru-sort', name: 'JavGuru · Xem nhiều',
         extra: [
-          { name: 'genre', options: jg.CATEGORIES.map(c => c[1]) },
+          { name: 'genre', options: [...jg.CATEGORIES.map(c => c[1]), ...jg.TOP_TAGS.map(t => 'tag/' + t)] },
           { name: 'skip' }
         ]
       },
@@ -77,7 +77,7 @@ function manifest() {
         // Catalog ẩn (Nuvio chỉ hiện khi khai báo; cần cho link thể loại/tag bấm được)
         type: 'movie', id: 'javguru-tag', name: 'JavGuru · Thể loại',
         extra: [
-          { name: 'genre', options: jg.CATEGORIES.map(c => c[1]) },
+          { name: 'genre', options: [...jg.CATEGORIES.map(c => c[1]), ...jg.TOP_TAGS.map(t => 'tag/' + t)] },
           { name: 'skip' }
         ]
       }
