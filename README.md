@@ -20,3 +20,13 @@ Addon theo Stremio addon protocol cho Nuvio (và Stremio): catalog + meta + stre
 ```bash
 node local.mjs   # http://localhost:3000/manifest.json
 ```
+
+## Env (Vercel Project → Settings → Environment Variables)
+- `JAVGURU_RELAY` — CF relay worker (mặc định `https://xn-relay.nguyenquocngu7863.workers.dev`)
+- `CF_ACCOUNT_ID`, `CF_API_TOKEN` — (tuỳ chọn) Cloudflare Browser Run /script cho server JuicyCodes (AV/IV)
+- `XNHAU_COOKIE` — (tuỳ chọn) cookie xNhau mặc định nếu không muốn dùng `/configure`
+
+## Ghi chú deploy
+- Function `api/index.js`, `maxDuration: 60` (cần gói Vercel Pro/Hobby cho phép? Hobby max 60s).
+- DoodStream dùng `curl` binary nếu có; nếu runtime không có thì tự fallback sang `node:https`.
+- Poster JavGuru: trả `posterShape: 'landscape'` (ảnh site vốn ngang 550x374).
