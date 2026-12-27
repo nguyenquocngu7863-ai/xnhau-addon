@@ -72,6 +72,14 @@ function manifest() {
           { name: 'genre', options: jg.CATEGORIES.map(c => c[1]) },
           { name: 'skip' }
         ]
+      },
+      {
+        // Catalog ẩn (Nuvio chỉ hiện khi khai báo; cần cho link thể loại/tag bấm được)
+        type: 'movie', id: 'javguru-tag', name: 'JavGuru · Thể loại',
+        extra: [
+          { name: 'genre', options: jg.CATEGORIES.map(c => c[1]) },
+          { name: 'skip' }
+        ]
       }
     ],
     behaviorHints: { configurable: true, configurationRequired: false }
@@ -248,7 +256,7 @@ function jgId(href) {
 }
 
 async function handleCatalog(res, req, url, type, catId, extraSeg) {
-  if (catId === 'javguru' || catId === 'javguru-sort') {
+  if (catId === 'javguru' || catId === 'javguru-sort' || catId === 'javguru-tag') {
     return await handleJavGuruCatalog(res, req, url, extraSeg, catId === 'javguru-sort');
   }
   const cookie = getCookie(req, url);
@@ -320,7 +328,17 @@ async function handleJavGuruMeta(res, req, url, idRaw) {
   const title = (html && html.match(/<title>([^<]+)<\/title>/i) || [])[1] || gid;
   const img = (html && (html.match(/og:image["'\s]+content="([^"]+)"/i) || html.match(/<img[^>]+src="(https?:\/\/[^"]+)"[^>]*alt/i) || []))[1] || null;
   const desc = (html && (html.match(/name="description"\s+content="([^"]+)"/i) || html.match(/og:description["'\s]+content="([^"]+)"/i) || []))[1] || '';
-  json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, posterShape: 'landscape', description: htmlDecode(desc) } }, 200, 600);
+  // Tag/category từ trang detail → genres (hiển thị) + links (bấm được, deep link discover).
+  const { cats, tags } = jg.parseTags(html || '');
+  const genres = [...new Set([...cats.map(c => c.name), ...tags.map(t => t.name)])].slice(0, 30);
+  const baseUrl = req.headers['x-forwarded-proto'] ? `${req.headers['x-forwarded-proto']}://${req.headers['x-forwarded-host'] || req.headers.host}` : `http://${req.headers.host}`;
+  const manifestUrl = `${baseUrl}/manifest.json`;
+  const linkUrl = (kind, slug) => `stremio:///discover/${encodeURIComponent(manifestUrl)}/movie/javguru-tag?genre=${encodeURIComponent(kind + '/' + slug)}`;
+  const links = [
+    ...cats.map(c => ({ name: c.name, category: 'Thể loại', url: linkUrl('category', c.slug) })),
+    ...tags.map(t => ({ name: t.name, category: 'Tag', url: linkUrl('tag', t.slug) }))
+  ];
+  json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, posterShape: 'landscape', description: htmlDecode(desc), genres, links } }, 200, 600);
 }
 
 async function handleJavGuruStream(res, req, url, idRaw) {

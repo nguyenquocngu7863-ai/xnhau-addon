@@ -676,6 +676,24 @@ export async function getDetail(id) {
   return { html, url };
 }
 
+
+
+// Tags/categories từ trang detail JavGuru: <a href="https://jav.guru/category/xxx/">Name</a> và /tag/xxx/
+export function parseTags(html) {
+  const cats = [], tags = [], seen = new Set();
+  if (!html) return { cats, tags };
+  const rx = /href="https:\/\/jav\.guru\/(category|tag)\/([^"\/]+)\/"\s*[^>]*>([^<]{1,60})</gi;
+  let m;
+  while ((m = rx.exec(html))) {
+    const kind = m[1].toLowerCase(), slug = m[2], name = htmlDecode(m[3].trim());
+    const key = kind + '/' + slug;
+    if (seen.has(key) || !name) continue;
+    seen.add(key);
+    (kind === 'category' ? cats : tags).push({ slug, name });
+  }
+  return { cats, tags };
+}
+
 export const CATEGORIES = [
   ['JAV', 'category/jav'], ['Không che', 'category/decensored'], ['Có phụ đề', 'category/english-subbed'],
   ['Amateur', 'category/amateur'], ['Idol', 'category/idol'], ['FC2', 'category/FC2'], ['4K', 'category/4k']
