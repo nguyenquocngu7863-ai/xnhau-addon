@@ -133,31 +133,68 @@ function rewritePlaylist(text, baseUrl, origin, ref) {
   }).join('\n');
 }
 
+// /pm upstream: dùng node:https (không dùng undici fetch — fetch tự thêm
+// Accept-Language: * và CDN JavGuru (maxstream/tnmr) trả 403, đã đo).
+import https from 'node:https';
+import http from 'node:http';
+
+function upstreamRequest(url, headers, timeout = 20000, hops = 5) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const go = (u, hdrs, hop) => {
+      let p;
+      try { p = new URL(u); } catch { return finish(null); }
+      const lib = p.protocol === 'http:' ? http : https;
+      const req = lib.request({
+        hostname: p.hostname, port: p.port || undefined,
+        path: p.pathname + p.search, method: 'GET', headers: hdrs,
+        servername: p.hostname, timeout
+      }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hop < hops) {
+          res.resume();
+          return go(new URL(res.headers.location, u).toString(), hdrs, hop + 1);
+        }
+        finish({ status: res.statusCode, headers: res.headers, stream: res, url: u });
+      });
+      req.on('timeout', () => { req.destroy(); finish(null); });
+      req.on('error', () => finish(null));
+      req.end();
+    };
+    go(url, headers, 0);
+  });
+}
+
 async function handlePm(req, res, url) {
   const target = url.searchParams.get('u');
   const ref = url.searchParams.get('r') || '';
   res.setHeader('Access-Control-Allow-Origin', '*');
   if (!target || !/^https?:\/\//i.test(target)) { res.statusCode = 400; return res.end('bad url'); }
-  const headers = { 'User-Agent': req.headers['user-agent'] || 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36' };
+  // UA cố định upstream: CDN JavGuru (tnmr/maxstream) chặn UA lạ ('node', ExoPlayer...) → 403.
+  // Không dùng UA của client.
+  const headers = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36' };
   if (req.headers['range']) headers['Range'] = req.headers['range'];
   if (ref) headers['Referer'] = ref;
   else if (/maxstream/i.test(new URL(target).hostname)) headers['Referer'] = 'https://maxstream.org/';
-  let up;
-  try {
-    up = await fetch(target, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
-  } catch (e) { res.statusCode = 502; return res.end('upstream error'); }
+  let up = await upstreamRequest(target, headers, 20000, 0);
+  if (!up) { res.statusCode = 502; return res.end('upstream error'); }
   // CDN chặn IP Vercel (403) → thử qua relay worker (egress Cloudflare) rồi mới bỏ.
   if (up.status === 403 || up.status === 404) {
     try {
       const tu = new URL(target);
       const rel = `https://xn-relay.nguyenquocngu7863.workers.dev/${tu.hostname}${tu.pathname}${tu.search}`;
-      const up2 = await fetch(rel, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
-      if (up2.ok) up = up2;
+      const up2 = await upstreamRequest(rel, headers, 20000, 0);
+      if (up2 && up2.status >= 200 && up2.status < 400) { up.stream.resume(); up = up2; }
+      else if (up2) up2.stream.resume();
     } catch (e) {}
   }
-  const ct = up.headers.get('content-type') || '';
-  const buf = Buffer.from(await up.arrayBuffer());
-  if (/mpegurl|\.m3u8/i.test(ct) || /^#EXTM3U/.test(buf.toString('utf8', 0, 16))) {
+  const hdr = up.headers;
+  const ct = String(hdr['content-type'] || '').toLowerCase();
+  const isPlaylist = /mpegurl|\.m3u8/i.test(ct) || /\.m3u8(\?|$)/i.test(target);
+  if (isPlaylist) {
+    const chunks = [];
+    for await (const c of up.stream) chunks.push(c);
+    const buf = Buffer.concat(chunks);
     // Host/protocol từ request hiện tại (Vercel: https + x-forwarded-host; local http://127.0.0.1:3111)
     const protoNow = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
     const origin = `${protoNow}://${req.headers['x-forwarded-host'] || req.headers.host || url.host}`;
@@ -167,12 +204,14 @@ async function handlePm(req, res, url) {
     res.setHeader('Cache-Control', 'no-store');
     return res.end(text);
   }
+  // Binary (mp4/segment): pipe thẳng, không buffer cả file (DD 5.8GB → trước đây timeout).
   res.statusCode = up.status;
   if (ct) res.setHeader('Content-Type', ct);
-  const cr = up.headers.get('content-range'); if (cr) res.setHeader('Content-Range', cr);
-  const cl = up.headers.get('content-length'); if (cl) res.setHeader('Content-Length', cl);
+  if (hdr['content-range']) res.setHeader('Content-Range', hdr['content-range']);
+  if (hdr['content-length']) res.setHeader('Content-Length', hdr['content-length']);
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'no-store');
-  return res.end(buf);
+  up.stream.pipe(res);
 }
 
 function parseExtra(seg) {
@@ -299,9 +338,15 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   const out = [];
   // URL CDN gắn token theo IP mỗi máy fetch: VI (vidara s1q2105), JK (maxstream). Khi function
   // chạy trên Vercel (IP khác client) client sẽ 404/403 → bọc /pm (function fetch cùng IP).
-  const base = `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
+  const protoNow = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
+  const base = `${protoNow}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
   const isVercel = !!req.headers['x-vercel-id'] || !!process.env.VERCEL;
-  const needProxy = (label, u) => isVercel && /VI|JK|LU/i.test(label) && !/\/pm\?/.test(u);
+  // Local: client (phone/PC cùng IP nhà) tải LU/JK bị CDN 403 → cũng phải bọc /pm (function
+  // fetch có relay fallback). DD cũng qua /pm để kèm Referer embed (Dood đòi Referer).
+  // VI direct client 200 (token gắn IP nhà) nên chỉ proxy khi trên Vercel.
+  const needProxy = (label, u) => !/\/pm\?/.test(u) && (
+    /DD|JK|LU/i.test(label) || (isVercel && /VI/i.test(label))
+  );
   // Mốc trả: gom trong ~3.5s. Server nào xong trước trả trước (VI ~1.7s, JK/LU ~2.5s);
   // server chậm (SB hay treo 4-10s) không giữ chân cả request.
   let timer;
