@@ -334,10 +334,10 @@ async function handleJavGuruMeta(res, req, url, idRaw) {
   const baseUrl = req.headers['x-forwarded-proto'] ? `${req.headers['x-forwarded-proto']}://${req.headers['x-forwarded-host'] || req.headers.host}` : `http://${req.headers.host}`;
   const manifestUrl = `${baseUrl}/manifest.json`;
   const linkUrl = (kind, slug) => `stremio:///discover/${encodeURIComponent(manifestUrl)}/movie/javguru-tag?genre=${encodeURIComponent(kind + '/' + slug)}`;
-  // Nuvio (mobile) chỉ hiển thị chip cho category 'genres' (xem issue #2321) → dùng category 'genres' cho tất cả.
+  // Nuvio mobile chỉ đọc links category cast/director/writer (issue #2321) → đặt 'cast' để Nuvio hiện.
   const links = [
-    ...cats.map(c => ({ name: c.name, category: 'genres', url: linkUrl('category', c.slug) })),
-    ...tags.map(t => ({ name: t.name, category: 'genres', url: linkUrl('tag', t.slug) }))
+    ...cats.map(c => ({ name: c.name, category: 'cast', url: linkUrl('category', c.slug) })),
+    ...tags.map(t => ({ name: t.name, category: 'cast', url: linkUrl('tag', t.slug) }))
   ];
   json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, posterShape: 'landscape', description: htmlDecode(desc), genres, links } }, 200, 600);
 }
