@@ -291,6 +291,7 @@ export default async function handler(req, res) {
     }
     res.statusCode = 404;
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('X-Debug-Url', String(req.url || '').slice(0, 200));
     res.end('not found');
   } catch (e) {
     res.statusCode = 500;
