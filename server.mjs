@@ -334,10 +334,20 @@ async function handleJavGuruMeta(res, req, url, idRaw) {
   const baseUrl = req.headers['x-forwarded-proto'] ? `${req.headers['x-forwarded-proto']}://${req.headers['x-forwarded-host'] || req.headers.host}` : `http://${req.headers.host}`;
   const manifestUrl = `${baseUrl}/manifest.json`;
   const linkUrl = (kind, slug) => `stremio:///discover/${encodeURIComponent(manifestUrl)}/movie/javguru-tag?genre=${encodeURIComponent(kind + '/' + slug)}`;
-  // Nuvio mobile chỉ đọc links category cast/director/writer (issue #2321) → đặt 'cast' để Nuvio hiện.
+  // Diễn viên thật (cast) từ link /actress/<slug>/ của site — để Nuvio hiện đúng mục "Diễn viên",
+  // không lẫn tag/category vào đó.
+  const actresses = [];
+  const aseen = new Set();
+  for (const m of (html || '').matchAll(/href="https:\/\/jav\.guru\/actress\/([^"\/]+)\/"[^>]*>([^<]{2,60})</gi)) {
+    const slug = m[1], name = htmlDecode(m[2].trim());
+    if (!slug || aseen.has(slug)) continue;
+    aseen.add(slug);
+    actresses.push({ slug, name });
+  }
   const links = [
-    ...cats.map(c => ({ name: c.name, category: 'cast', url: linkUrl('category', c.slug) })),
-    ...tags.map(t => ({ name: t.name, category: 'cast', url: linkUrl('tag', t.slug) }))
+    ...actresses.map(a => ({ name: a.name, category: 'cast', url: `stremio:///search?search=${encodeURIComponent(a.name)}` })),
+    ...cats.map(c => ({ name: c.name, category: 'genres', url: linkUrl('category', c.slug) })),
+    ...tags.map(t => ({ name: t.name, category: 'genres', url: linkUrl('tag', t.slug) }))
   ];
   json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, posterShape: 'landscape', description: htmlDecode(desc), genres, links } }, 200, 600);
 }
