@@ -146,6 +146,15 @@ async function handlePm(req, res, url) {
   try {
     up = await fetch(target, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
   } catch (e) { res.statusCode = 502; return res.end('upstream error'); }
+  // CDN chặn IP Vercel (403) → thử qua relay worker (egress Cloudflare) rồi mới bỏ.
+  if (up.status === 403 || up.status === 404) {
+    try {
+      const tu = new URL(target);
+      const rel = `https://xn-relay.nguyenquocngu7863.workers.dev/${tu.hostname}${tu.pathname}${tu.search}`;
+      const up2 = await fetch(rel, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+      if (up2.ok) up = up2;
+    } catch (e) {}
+  }
   const ct = up.headers.get('content-type') || '';
   const buf = Buffer.from(await up.arrayBuffer());
   if (/mpegurl|\.m3u8/i.test(ct) || /^#EXTM3U/.test(buf.toString('utf8', 0, 16))) {
