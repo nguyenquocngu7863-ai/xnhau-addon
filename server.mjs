@@ -2,6 +2,7 @@
 // Routes: /manifest.json /configure /catalog/{type}/{id}.json /meta/{type}/{id}.json /stream/{type}/{id}.json
 import crypto from 'node:crypto';
 import { resolveHost, parseList, buildUri, parseStreams, getDetail, fetchText, htmlDecode, FALLBACK_GENRES } from './xnhau.mjs';
+import * as jg from './javguru.mjs';
 
 const ADDON_ID = 'com.xnhau.nuvio';
 const CATALOG_ID = 'xnhau';
@@ -54,6 +55,21 @@ function manifest() {
         extra: [
           { name: 'search' },
           { name: 'genre', options: FALLBACK_GENRES },
+          { name: 'skip' }
+        ]
+      },
+      {
+        type: 'movie', id: 'javguru', name: 'JavGuru Mới nhất',
+        extra: [
+          { name: 'search' },
+          { name: 'genre', options: jg.CATEGORIES.map(c => c[1]) },
+          { name: 'skip' }
+        ]
+      },
+      {
+        type: 'movie', id: 'javguru-sort', name: 'JavGuru · Xem nhiều',
+        extra: [
+          { name: 'genre', options: jg.CATEGORIES.map(c => c[1]) },
           { name: 'skip' }
         ]
       }
@@ -116,7 +132,19 @@ function lumaId(href, id) {
   return 'xnhau:' + id;
 }
 
+function jgId(href) {
+  try {
+    const u = new URL(href);
+    const m = u.pathname.match(/^\/(\d{4,})\/([^/]+)\/?$/);
+    if (m) return 'jg:' + m[1] + '/' + m[2];
+  } catch (e) {}
+  return 'jg:' + href;
+}
+
 async function handleCatalog(res, req, url, type, catId, extraSeg) {
+  if (catId === 'javguru' || catId === 'javguru-sort') {
+    return await handleJavGuruCatalog(res, req, url, extraSeg, catId === 'javguru-sort');
+  }
   const cookie = getCookie(req, url);
   const extra = parseExtra(extraSeg);
   const host = await resolveHost();
@@ -138,6 +166,7 @@ async function handleCatalog(res, req, url, type, catId, extraSeg) {
 
 async function handleMeta(res, req, url, type, idRaw) {
   let id = decodeURIComponent(idRaw);
+  if (id.startsWith('jg:')) return await handleJavGuruMeta(res, req, url, idRaw);
   if (id.startsWith('xnhau:')) id = id.slice(6);
   const cookie = getCookie(req, url);
   const { html: pageHtml, url: pageUrl } = await getDetail(id, cookie);
@@ -151,10 +180,70 @@ async function handleMeta(res, req, url, type, idRaw) {
   }, 200, 600);
 }
 
+async function handleJavGuruCatalog(res, req, url, extraSeg, forceViews) {
+  const extra = parseExtra(extraSeg);
+  const skip = parseInt(extra.skip || '0', 10) || 0;
+  const page = Math.floor(skip / 24) + 1;
+  const sort = forceViews ? 'views' : null;
+  const uri = jg.buildUri({ search: extra.search, category: extra.genre, page, sort });
+  const html = await jg.fetchHtml(jg.relay(uri), 'inside-article', 3, 9000);
+  const items = jg.parseList(html || '');
+  const metas = items.map(x => ({
+    id: jgIdFor(x.href, x.id),
+    type: 'movie', name: x.name, poster: x.poster || null, posterShape: 'poster',
+    description: ''
+  }));
+  json(res, { metas }, 200, 300);
+}
+
+function jgIdFor(href, id) {
+  try {
+    const u = new URL(href);
+    const m = u.pathname.match(/^\/(\d{4,})\/([^/]+)\/?$/);
+    if (m) return 'jg:' + m[1] + '/' + m[2];
+  } catch (e) {}
+  return 'jg:' + id;
+}
+
+async function handleJavGuruMeta(res, req, url, idRaw) {
+  let id = decodeURIComponent(idRaw);
+  const gid = id.startsWith('jg:') ? id.slice(3) : id;
+  const { html } = await jg.getDetail(gid);
+  const title = (html && html.match(/<title>([^<]+)<\/title>/i) || [])[1] || gid;
+  const img = (html && (html.match(/og:image["'\s]+content="([^"]+)"/i) || html.match(/<img[^>]+src="(https?:\/\/[^"]+)"[^>]*alt/i) || []))[1] || null;
+  const desc = (html && (html.match(/name="description"\s+content="([^"]+)"/i) || html.match(/og:description["'\s]+content="([^"]+)"/i) || []))[1] || '';
+  json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, description: htmlDecode(desc) } }, 200, 600);
+}
+
+async function handleJavGuruStream(res, req, url, idRaw) {
+  let id = decodeURIComponent(idRaw);
+  const gid = id.startsWith('jg:') ? id.slice(3) : id;
+  const { html } = await jg.getDetail(gid);
+  if (!html) return json(res, { streams: [] }, 200, 60);
+  const servers = jg.parseServers(html);
+  const out = [];
+  // Thử server theo thứ tự ưu tiên (SB → DD → LU → TV → JK → VO), tối đa 2 server để nhanh
+  let tried = 0;
+  for (const s of servers) {
+    if (tried >= 2) break;
+    tried++;
+    try {
+      const st = await jg.resolveServer(s, { useChrome: true });
+      for (const x of st) {
+        out.push({ name: 'JavGuru', title: (x.label || 'Video') + ' · ' + s.label, url: x.url,
+          behaviorHints: { filename: 'video.' + (x.kind === 'mp4' ? 'mp4' : 'm3u8') } });
+      }
+      if (out.length) break;
+    } catch (e) {}
+  }
+  json(res, { streams: out }, 200, 60);
+}
+
 function match(s, rx) { const m = s.match(rx); return m ? m[1] : null; }
 
 async function handleStream(res, req, url, type, idRaw) {
   const id = decodeURIComponent(idRaw);
+  if (id.startsWith('jg:')) return await handleJavGuruStream(res, req, url, idRaw);
   const cookie = getCookie(req, url);
   const real = id.startsWith('xnhau:') ? id.slice(6) : id;
   const { html: pageHtml, host } = await getDetail(real, cookie);

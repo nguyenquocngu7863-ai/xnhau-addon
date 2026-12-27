@@ -1,0 +1,488 @@
+// JavGuru scraper — port từ lampac Modules/Adult/JavGuru (Service.cs).
+// Nguồn: jav.guru (Cloudflare chặn IP data-center → fetch qua CF relay worker).
+// Chrome headless (Cloudflare Browser Run /script) cho server JuicyCodes (VI/AV) & VO (voe.sx).
+const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36';
+const HOST = 'https://jav.guru';
+const REF = 'https://jav.guru/';
+
+// Relay worker egress Cloudflare (cùng worker cf-relay của lampac; host jav.guru trong ALLOW).
+const RELAY_BASE = (process.env.JAVGURU_RELAY || 'https://xn-relay.nguyenquocngu7863.workers.dev').replace(/\/+$/, '');
+
+export function relay(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return url;
+  if (url.startsWith(RELAY_BASE)) return url;
+  try {
+    const u = new URL(url);
+    if (!u.hostname.endsWith('jav.guru')) return url; // chỉ relay host jav.guru
+    return `${RELAY_BASE}/${u.hostname}${u.pathname}${u.search}`;
+  } catch { return url; }
+}
+
+async function curlGet(url, { referer = REF, timeout = 15000, redirect = 'follow', headers = {} } = {}) {
+  const h = {
+    'User-Agent': UA,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    ...headers
+  };
+  if (referer) h['Referer'] = referer;
+  const res = await fetch(url, { headers: h, redirect, signal: AbortSignal.timeout(timeout) });
+  const text = await res.text();
+  return { status: res.status, text, url: res.url, headers: res.headers };
+}
+
+// GET có retry (JavGuru gateway hay trả 520 hoặc rỗng).
+export async function fetchHtml(url, marker = '', tries = 3, timeout = 8000) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await curlGet(url, { timeout });
+      if (r.status === 200 && r.text && (!marker || r.text.includes(marker))) return r.text;
+    } catch (e) {}
+    if (i < tries - 1) await new Promise(r => setTimeout(r, 300 * (i + 1)));
+  }
+  return null;
+}
+
+// ---------- list / taxonomy ----------
+
+export function normalizeSort(sort) {
+  const s = String(sort || '').trim().toLowerCase();
+  return ['views', 'likes', 'title'].includes(s) ? s : null;
+}
+
+export function buildUri({ search, category, page = 1, sort = null } = {}) {
+  const so = sort ? 'orderby=' + sort : '';
+  if (search) {
+    const q = '?s=' + encodeURIComponent(search.trim()) + (page > 1 ? '&paged=' + page : '') + (so ? '&' + so : '');
+    return HOST + '/' + q;
+  }
+  const sq = so ? '?' + so : '';
+  let path;
+  if (category) {
+    if (/^https?:\/\//i.test(category)) return normalizePageUrl(category, page) + sq;
+    path = '/' + String(category).trim().replace(/^\/+|\/+$/g, '') + '/';
+  } else path = '/';
+  if (page > 1) path = path.replace(/\/+$/, '') + '/page/' + page + '/';
+  return HOST + path + sq;
+}
+
+export function normalizePageUrl(url, page = 1) {
+  if (!url) return HOST + '/';
+  let u = String(url).trim();
+  if (u.startsWith('//')) u = 'https:' + u;
+  if (!/^https?:\/\//i.test(u)) u = HOST + (u.startsWith('/') ? u : '/' + u);
+  u = u.replace(/\/+$/, '');
+  if (page > 1) {
+    u = u.replace(/\/page\/\d+$/i, '');
+    u += '/page/' + page;
+  }
+  return u + '/';
+}
+
+export function parseList(html) {
+  const out = [];
+  const seen = new Set();
+  if (!html) return out;
+  for (const raw of html.split('<div class="inside-article">')) {
+    if (raw.length < 200) continue;
+    const block = raw.slice(0, 6000);
+    const hm = block.match(/<a href="(https:\/\/jav\.guru\/\d{4,}\/[a-z0-9\-]+[^"]*)"/i);
+    if (!hm) continue;
+    const href = normalizePageUrl(hm[1]);
+    if (seen.has(href)) continue;
+    seen.add(href);
+    let name = '';
+    const tm = block.match(/<a href="https:\/\/jav\.guru\/[^"]+" title="([^"]{4,400})"/i);
+    if (tm) name = htmlDecode(tm[1].trim());
+    if (!name) {
+      const im = block.match(/<img[^>]+alt="([^"]{4,400})"/i);
+      if (im) name = htmlDecode(im[1].trim());
+    }
+    if (!name) continue;
+    const pm = block.match(/<img[^>]+src="(https?:\/\/[^"]+)"/i);
+    const poster = pm ? pm[1] : '';
+    // slug id = path /1094097/slug/
+    const mm = href.match(/jav\.guru\/(\d{4,})\/([a-z0-9\-]+)\/?$/i);
+    const id = mm ? mm[1] + '/' + mm[2] : href;
+    out.push({ id, href, name, poster });
+  }
+  return out;
+}
+
+function htmlDecode(s) {
+  return String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#039;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n));
+}
+
+// detail page → servers [{label, gateway, pageUrl, kind}]
+export function parseServers(html, detailUrl = '') {
+  const out = [];
+  if (!html) return out;
+  const seen = new Set();
+  const rx = /data-localize="([a-z0-9]+)"[^>]*>\s*([^<]{2,20})<\/a>/gi;
+  let m;
+  while ((m = rx.exec(html))) {
+    const token = m[1], label = htmlDecode(m[2].trim());
+    const page = varIframeUrl(html, token);
+    if (!page || !/^https?:\/\//i.test(page)) continue;
+    const gw = gatewayUrl(page);
+    if (!gw || seen.has(gw)) continue;
+    seen.add(gw);
+    out.push({ label, pageUrl: page, gateway: gw, kind: serverKind(gw) });
+  }
+  return out.sort((a, b) => priority(a.label) - priority(b.label));
+}
+
+function varIframeUrl(html, token) {
+  const at = html.indexOf('var ' + token + ' =');
+  if (at < 0) return null;
+  const end = html.indexOf('};', at);
+  if (end < 0) return null;
+  const block = html.slice(at, end + 2);
+  const m = block.match(/"iframe_url"\s*:\s*"([A-Za-z0-9+/=]+)"/);
+  if (!m) return null;
+  try { return Buffer.from(m[1], 'base64').toString('utf8').trim(); } catch { return null; }
+}
+
+// iframe_url: https://jav.guru/searcho/?<xxxx>d=<token>&bg=... → gateway ?<x>r=<reverse(token)>
+export function gatewayUrl(iframeUrl) {
+  const m = String(iframeUrl || '').match(/[?&]([a-z])d=([0-9a-z]+)/i);
+  if (!m) return null;
+  const rtype = m[1].toLowerCase();
+  const rev = m[2].split('').reverse().join('');
+  const path = iframeUrl.split('?')[0];
+  return `${path}?${rtype}r=${rev}`;
+}
+
+function priority(label) {
+  const l = label.toUpperCase();
+  if (l.includes('SB')) return 0;
+  if (l.includes('DD')) return 1;
+  if (l.includes('LU')) return 2;
+  if (l.includes('TV')) return 3;
+  if (l.includes('JK')) return 4;
+  return 5;
+}
+
+function serverKind(gateway) {
+  if (!gateway) return '';
+  if (/[?&][gc][dr]=[0-9a-z]+/i.test(gateway)) return 'hls'; // JuicyCodes
+  if (/[?&]t[dr]=[0-9a-z]+/i.test(gateway)) return 'hls';   // VO
+  if (/[?&]h[dr]=[0-9a-z]+/i.test(gateway)) return 'mp4';   // DoodStream
+  if (/[?&][oex]r=[0-9a-z]+/i.test(gateway)) return 'hls';
+  return '';
+}
+
+export function parseServersKinds(servers) {
+  return servers;
+}
+
+// ---------- stream resolution ----------
+
+export function unpack(html) {
+  if (!html) return null;
+  const m = html.match(/eval\(function\(p,a,c,k,e,d\)\{[^}]*\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)\)\)/i);
+  if (!m) return null;
+  let p = m[1];
+  const a = parseInt(m[2], 10), c = parseInt(m[3], 10), k = m[4].split('|');
+  if (!a || !c) return null;
+  for (let i = c - 1; i >= 0; i--) {
+    if (i >= k.length || !k[i]) continue;
+    const tok = toBase(i, a);
+    p = p.replace(new RegExp('\\b' + tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), () => k[i]);
+  }
+  return p;
+}
+
+function toBase(v, b) {
+  if (v === 0) return '0';
+  let out = '';
+  while (v > 0) {
+    const d = v % b;
+    out = (d < 10 ? String.fromCharCode(48 + d) : String.fromCharCode(87 + d)) + out;
+    v = Math.floor(v / b);
+  }
+  return out;
+}
+
+export function playerJsFile(html) {
+  const src = unpack(html) ?? html;
+  if (!src) return null;
+  let m = src.match(/file\s*:\s*["'](https?:\/\/[^"']+?\.m3u8[^"']*)["']/i);
+  if (m) return htmlDecode(m[1]);
+  m = src.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
+  return m ? htmlDecode(m[0]) : null;
+}
+
+export function streamUrls(html) {
+  const urls = [];
+  const seen = new Set();
+  const add = u => {
+    u = htmlDecode(String(u || '').trim());
+    if (u.startsWith('//')) u = 'https:' + u;
+    if (/^https?:\/\//i.test(u) && !seen.has(u)) { seen.add(u); urls.push(u); }
+  };
+  if (!html) return urls;
+  let m;
+  const rx = /data-hash="(https?:\/\/[^"]+)"/gi;
+  while ((m = rx.exec(html))) add(m[1]);
+  if (!urls.length) {
+    const rx2 = /(https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*)/gi;
+    while ((m = rx2.exec(html))) add(m[1]);
+  }
+  if (!urls.length) {
+    const mp4 = html.match(/urlPlay\s*=\s*'([^']+\.(?:mp4|m4v))'/i);
+    if (mp4) add(mp4[1]);
+  }
+  urls.sort((x, y) => {
+    const sx = x.includes('master') ? 0 : 1, sy = y.includes('master') ? 0 : 1;
+    if (sx !== sy) return sx - sy;
+    return y.localeCompare(x);
+  });
+  return urls;
+}
+
+function isDeadPlayer(html) {
+  return !!html && (/Video Unavailable/i.test(html) || /do not exist/i.test(html));
+}
+
+// DoodStream: embed → pass_md5 → direct mp4 (cần Referer embed).
+export async function doodSource(embedUrl, referer = REF, body = null) {
+  let html = body, finalUrl = embedUrl;
+  if (!html || !html.includes('pass_md5')) {
+    try {
+      const r = await curlGet(embedUrl, { referer: referer || REF, timeout: 10000 });
+      html = r.text; finalUrl = r.url || embedUrl;
+    } catch (e) { return null; }
+  }
+  const m = (html || '').match(/(pass_md5\/[A-Za-z0-9_\-]+\/[A-Za-z0-9]+)/);
+  if (!m) return null;
+  const at = finalUrl.indexOf('/e/');
+  if (at < 8) return null;
+  const baseUrl = finalUrl.slice(0, at);
+  let src = await fetchHtml(`${baseUrl}/${m[1]}?referer=jav.guru`, '', 3, 8000);
+  src = (src || '').trim();
+  if (!/^https?:\/\//i.test(src)) return null;
+  const token = m[1].split('/').pop();
+  const expiry = Date.now();
+  return { url: src + (src.includes('?') ? '&' : '?') + `token=${token}&expiry=${expiry}`, referer: baseUrl };
+}
+
+// Cloudflare Browser Run /script (Chrome thật trên CDN Cloudflare) để giải JuicyCodes/VO.
+// Trả { file } hoặc { error }.
+export async function chromeResolve(pageUrl, referer = REF, mode = 'jc') {
+  const account = process.env.CF_ACCOUNT_ID;
+  const token = process.env.CF_API_TOKEN;
+  if (!account || !token) return { error: 'missing CF_ACCOUNT_ID/CF_API_TOKEN' };
+  const url = `https://api.cloudflare.com/client/v4/accounts/${account}/browser-run/script`;
+  const code = mode === 'vo'
+    ? `async ({ page }) => {
+        let got = null;
+        page.on('request', req => { const u = req.url(); if (!got && /\\.(m3u8|mp4)(\\?|$)/i.test(u) && !/ads|ima3|doubleclick/i.test(u)) got = u; });
+        await page.goto(${JSON.stringify(pageUrl)}, { waitUntil: 'domcontentloaded', timeout: 20000 });
+        let file = null;
+        for (let i = 0; i < 10; i++) {
+          try {
+            file = await page.evaluate(() => {
+              try {
+                var p = jwplayer('a'); var pl = p && p.getPlaylist ? p.getPlaylist() : null;
+                var s = pl && pl[0] && pl[0].sources ? pl[0].sources : null;
+                return (s && s[0] && s[0].file) ? s[0].file : null;
+              } catch (e) { return null; }
+            });
+          } catch (e) {}
+          if (file || got) break;
+          await new Promise(r => setTimeout(r, 700));
+        }
+        return { file: file || got || null };
+      }`
+    : `async ({ page }) => {
+        let got = null;
+        page.on('request', req => { const u = req.url(); if (!got && /\\.(m3u8|mp4)(\\?|$)/i.test(u) && !/ads|ima3|doubleclick/i.test(u)) got = u; });
+        await page.goto(${JSON.stringify(pageUrl)}, { waitUntil: 'domcontentloaded', timeout: 20000 });
+        let file = null;
+        for (let i = 0; i < 10; i++) {
+          try {
+            file = await page.evaluate(() => {
+              var ids = ['jc-player', 'a', 'player'];
+              for (var n = 0; n < ids.length; n++) {
+                try {
+                  var p = jwplayer(ids[n]);
+                  var cfg = p && p.getConfig ? p.getConfig() : null;
+                  var s = cfg && cfg.sources ? cfg.sources : null;
+                  if (s && s.file) return s.file;
+                  var pl = p && p.getPlaylist ? p.getPlaylist() : null;
+                  var s2 = pl && pl[0] && pl[0].sources ? pl[0].sources : null;
+                  if (s2 && s2[0] && s2[0].file) return s2[0].file;
+                } catch (e) {}
+              }
+              return null;
+            });
+          } catch (e) {}
+          if (file || got) break;
+          await new Promise(r => setTimeout(r, 700));
+        }
+        return { file: file || got || null };
+      }`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, library: 'playwright', timeout: 30000 }),
+      signal: AbortSignal.timeout(45000)
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok || !j || !j.success) return { error: 'chrome http ' + res.status + ' ' + (j && j.errors && j.errors[0] && j.errors[0].message || '') };
+    const file = j.result && j.result.file;
+    return file ? { file } : { error: 'chrome no file' };
+  } catch (e) { return { error: 'chrome ex ' + e.message }; }
+}
+
+// Resolve streams cho 1 server (gateway, label, kind).
+// Kết quả: [{ url, label, referer }] (đã tách variant nếu master 2 level).
+export async function resolveServer(server, { useChrome = true } = {}) {
+  const gatewayRaw = relay(server.gateway);
+  const label = server.label || '';
+  const lb = label.toUpperCase();
+  const isVo = lb.includes('VO');
+  const isDd = lb.includes('DD');
+  const isSb = lb.includes('SB');
+
+  if (isDd) {
+    const hop = await curlGet(gatewayRaw, { referer: REF, timeout: 10000 });
+    const dood = await doodSource(hop.url || gatewayRaw, REF, hop.text);
+    if (!dood) return [];
+    return [{ url: dood.url, label: 'Stream', referer: dood.referer, kind: 'mp4' }];
+  }
+
+  if (isVo) {
+    if (!useChrome) return [];
+    // gateway 302 → embed URL cần follow redirect. fetch với redirect manual? dùng follow:
+    let finalUrl = server.gateway;
+    try { const r = await curlGet(server.gateway, { referer: REF, timeout: 10000, redirect: 'manual' }); finalUrl = r.headers.get('location') || finalUrl; } catch {}
+    const r = await chromeResolve(finalUrl, REF, 'vo');
+    if (!r.file) return [];
+    return [{ url: r.file, label: /\.mp4/i.test(r.file) ? 'MP4' : 'HLS', kind: /\.mp4/i.test(r.file) ? 'mp4' : 'hls' }];
+  }
+
+  // Fetch player page (may be 520 → retry)
+  const player = await fetchHtml(gatewayRaw, '', isSb ? 5 : 3, 6000);
+  if (!player || isDeadPlayer(player)) return [];
+
+  if (player.includes('_juicycodes(')) {
+    // JuicyCodes: cần Chrome thật (base ở gateway real URL: tránh relay đã follow, dùng page
+    // gateway follow redirect: ở đây gateway = /searcho/?gr=.., curl đã 302 sang embed — dùng url cuối)
+    if (!useChrome) return [];
+    const r = await chromeResolve(gatewayRaw, REF, 'jc');
+    if (!r.file) return [];
+    return [{ url: r.file, label: /\.mp4/i.test(r.file) ? 'MP4' : 'HLS', kind: /\.mp4/i.test(r.file) ? 'mp4' : 'hls' }];
+  }
+
+  if (player.includes("MIRROR = '")) {
+    // Vidara: MIRROR = 'https://<mirror>/e/<filecode>' → POST /api/stream
+    const mm = player.match(/var\s+MIRROR\s*=\s*'([^']+)'/);
+    if (!mm) return [];
+    const mirror = mm[1].trim();
+    let mu; try { mu = new URL(mirror); } catch { return []; }
+    const origin = mu.origin;
+    const filecode = mu.pathname.replace(/\/+$/, '').split('/').pop();
+    if (!filecode) return [];
+    try {
+      const res = await fetch(origin + '/api/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA, 'Referer': mirror, 'Origin': origin },
+        body: JSON.stringify({ filecode, device: 'android', codecs: ['av1', 'h265'] }),
+        signal: AbortSignal.timeout(12000)
+      });
+      const txt = await res.text();
+      const su = txt.match(/"streaming_url"\s*:\s*"([^"]+)"/);
+      if (!su) return [];
+      const stream = JSON.parse('"' + su[1] + '"');
+      const ref = origin + '/';
+      const variants = await masterVariants(stream, ref);
+      if (variants.length) return variants.map(v => ({ url: v.url, label: v.label, referer: ref, kind: 'hls' }));
+      return [{ url: stream, label: 'HLS', referer: ref, kind: 'hls' }];
+    } catch (e) { return []; }
+  }
+
+  const packed = unpack(player);
+  let jsFile = packed ? playerJsFile(packed) : null;
+  let links = [];
+  if (isSb && packed) {
+    const host = await sbHost(gatewayRaw);
+    links = sbLinks(packed, host);
+  }
+  if (!links.length && jsFile) links = [jsFile];
+  if (!links.length) links = streamUrls(player);
+  if (!links.length) return [];
+
+  if (links.length > 1 || isSb) {
+    for (const cand of links) {
+      const variants = await masterVariants(cand, REF);
+      if (variants.length) return variants.map(v => ({ url: v.url, label: v.label, referer: null, kind: 'hls' }));
+    }
+    if (isSb) return [];
+  }
+  const variants = await masterVariants(links[0], REF);
+  if (variants.length) return variants.map(v => ({ url: v.url, label: v.label, referer: null, kind: 'hls' }));
+  const isMp4 = /\.mp4(\?|$)/i.test(links[0]);
+  return [{ url: links[0], label: isMp4 ? 'MP4' : 'HLS', referer: null, kind: isMp4 ? 'mp4' : 'hls' }];
+}
+
+function sbLinks(src, playerHost) {
+  const res = [];
+  const m = src.match(/var\s+links\s*=\s*\{([^}]{0,2000})\}/);
+  if (!m) return res;
+  const kv = {};
+  const rx = /"(hls\d)"\s*:\s*"([^"]+)"/g;
+  let x;
+  while ((x = rx.exec(m[1]))) kv[x[1]] = htmlDecode(x[2].trim());
+  for (const k of ['hls4', 'hls3', 'hls2']) {
+    let v = kv[k];
+    if (!v) continue;
+    if (v.startsWith('/') && playerHost) v = playerHost.replace(/\/+$/, '') + v;
+    if (/^https?:\/\//i.test(v)) res.push(v);
+  }
+  return res;
+}
+
+async function sbHost(gateway) {
+  try {
+    const r = await curlGet(gateway, { referer: REF, timeout: 8000, redirect: 'manual' });
+    const loc = r.headers.get('location');
+    if (!loc) return null;
+    return new URL(loc.startsWith('http') ? loc : 'https:' + loc).origin;
+  } catch { return null; }
+}
+
+export async function masterVariants(master, referer = REF, max = 3) {
+  try {
+    const r = await curlGet(master, { referer, timeout: 8000 });
+    if (r.status !== 200 || !r.text) return [];
+    const found = [];
+    const rx = /#EXT-X-STREAM-INF:([^\r\n]*)\r?\n\s*(\S+)/gi;
+    let m;
+    const dir = master.slice(0, master.lastIndexOf('/') + 1);
+    while ((m = rx.exec(r.text))) {
+      const px = m[1].match(/RESOLUTION=\d+x(\d+)/i);
+      let u = m[2].trim();
+      if (!/^https?:\/\//i.test(u)) u = dir + u.replace(/^\/+/, '');
+      found.push({ px: px ? parseInt(px[1], 10) : 0, url: u });
+    }
+    if (!found.length) return [];
+    return found.sort((a, b) => b.px - a.px).slice(0, max)
+      .map(x => ({ url: x.url, label: x.px ? x.px + 'p' : 'HLS' }));
+  } catch { return []; }
+}
+
+export async function getDetail(id) {
+  // id = "1094097/slug"
+  const url = /^https?:\/\//i.test(id) ? id : `${HOST}/${id}/`;
+  const html = await fetchHtml(relay(normalizePageUrl(url)), 'wp-btn-iframe', 4, 8000);
+  return { html, url };
+}
+
+export const CATEGORIES = [
+  ['JAV', 'category/jav'], ['Không che', 'category/decensored'], ['Có phụ đề', 'category/english-subbed'],
+  ['Amateur', 'category/amateur'], ['Idol', 'category/idol'], ['FC2', 'category/FC2'], ['4K', 'category/4k']
+];
+export const SORTS = [['Mới nhất', ''], ['Xem nhiều nhất', 'views'], ['Nhiều like nhất', 'likes'], ['Tên A–Z', 'title']];
