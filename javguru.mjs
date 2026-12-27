@@ -292,7 +292,9 @@ function isDeadPlayer(html) {
 // DoodStream: embed → pass_md5 → direct mp4 (cần Referer embed).
 // DoodStream (Cloudflare) chặn fingerprint Node TLS → 403/301 loop; gọi curl binary.
 import { execFileSync } from 'node:child_process';
+let curlMissing = false;
 function curlText(url, headers = {}, timeout = 8) {
+  if (curlMissing) return null;
   const args = ['-s', '-m', String(timeout), '-L', '-A', UA, '-w', '\n__STATUS__%{http_code} %{url_effective}'];
   for (const [k, v] of Object.entries(headers)) { if (v) args.push('-H', `${k}: ${v}`); }
   args.push('--', url);
@@ -302,15 +304,23 @@ function curlText(url, headers = {}, timeout = 8) {
     const body = at >= 0 ? out.slice(0, at) : out;
     const meta = at >= 0 ? out.slice(at + 11).trim().split(' ') : ['0', url];
     return { status: parseInt(meta[0], 10) || 0, finalUrl: meta[1] || url, text: body };
-  } catch { return null; }
+  } catch (e) {
+    if (e && e.code === 'ENOENT') curlMissing = true; // Vercel runtime không có curl binary
+    return null;
+  }
 }
 
 export async function doodSource(embedUrl, referer = REF, body = null) {
   let html = body, finalUrl = embedUrl;
   if (!html || !html.includes('pass_md5')) {
     const r = curlText(embedUrl, { Referer: referer || REF }, 7);
-    if (!r) return null;
-    html = r.text; finalUrl = r.finalUrl || embedUrl;
+    if (r) { html = r.text; finalUrl = r.finalUrl || embedUrl; }
+    else {
+      // Không có curl (Vercel) → thử node:https; egress IP Vercel khác máy nên có thể không bị CF chặn.
+      const n = await rawGet(embedUrl, { 'User-Agent': UA, 'Accept': 'text/html', 'Referer': referer || REF }, 7000, 'follow').catch(() => null);
+      if (!n || n.status !== 200) return null;
+      html = n.text; finalUrl = n.url || embedUrl;
+    }
   }
   const m = (html || '').match(/(pass_md5\/[A-Za-z0-9_\-]+\/[A-Za-z0-9]+)/);
   if (!m) return null;
@@ -319,6 +329,10 @@ export async function doodSource(embedUrl, referer = REF, body = null) {
   const baseUrl = finalUrl.slice(0, at);
   const pr = curlText(`${baseUrl}/${m[1]}?referer=jav.guru`, { Referer: finalUrl }, 7);
   let src = (pr && pr.text || '').trim();
+  if (!src && curlMissing) {
+    const n = await rawGet(`${baseUrl}/${m[1]}?referer=jav.guru`, { 'User-Agent': UA, 'Accept': '*/*', 'Referer': finalUrl }, 7000, 'follow').catch(() => null);
+    src = (n && n.status === 200 ? n.text : '').trim();
+  }
   if (!/^https?:\/\//i.test(src)) return null;
   const token = m[1].split('/').pop();
   const expiry = Date.now();
