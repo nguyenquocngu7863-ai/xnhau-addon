@@ -227,7 +227,11 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   const fast = servers.filter(s => !/VO|AV|IV/.test(s.label))
     .sort((a, b) => (order.findIndex(x => a.label.includes(x)) + 1 || 99) - (order.findIndex(x => b.label.includes(x)) + 1 || 99));
   const out = [];
-  await Promise.all(fast.map(async (s) => {
+  // Mốc trả: gom trong ~3.5s. Server nào xong trước trả trước (VI ~1.7s, JK/LU ~2.5s);
+  // server chậm (SB hay treo 4-10s) không giữ chân cả request.
+  let timer;
+  const deadline = new Promise(r => { timer = setTimeout(r, 3500); });
+  await Promise.race([Promise.all(fast.map(async (s) => {
     try {
       const st = await jg.resolveServer(s, { useChrome: false });
       for (const x of st) {
@@ -236,7 +240,8 @@ async function handleJavGuruStream(res, req, url, idRaw) {
           behaviorHints: { filename: 'video.' + (x.kind === 'mp4' ? 'mp4' : 'm3u8') } });
       }
     } catch (e) {}
-  }));
+  })), deadline]);
+  clearTimeout(timer);
   // Chỉ trả stream có playlist/segment 200 khi client tải (đã có verify trong resolveServer).
   const seen = new Set();
   const uniq = out.filter(x => !seen.has(x.url) && seen.add(x.url));

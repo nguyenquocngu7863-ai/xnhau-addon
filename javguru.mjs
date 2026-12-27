@@ -352,28 +352,30 @@ export async function chromeResolve(pageUrl, referer = REF, mode = 'jc') {
 // Kết quả: [{ url, label, referer }] (đã tách variant nếu master 2 level).
 // Resolve xong vẫn phải chơi được từ máy client: playlist (master → variant → segment
 // đầu tiên) phải trả 200. 200 trực tiếp = client tự tải; 200 qua relay = client tải qua worker.
-async function fetchOk(url) {
+async function fetchOk(url, ref = null) {
   try {
-    const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: '*/*' }, signal: AbortSignal.timeout(6000) });
+    const h = { 'User-Agent': UA, Accept: '*/*' };
+    if (ref) h['Referer'] = ref;
+    const r = await fetch(url, { headers: h, signal: AbortSignal.timeout(6000) });
     return r.status === 200 ? await r.text() : null;
   } catch { return null; }
 }
 
-async function playlistUsable(url) {
-  const t = await fetchOk(url);
+async function playlistUsable(url, ref = null) {
+  const t = await fetchOk(url, ref);
   if (!t || !t.includes('#EXT')) return false;
   const dir = url.slice(0, url.lastIndexOf('/') + 1);
   const m = t.match(/#EXT-X-STREAM-INF:[^\r\n]*\r?\n\s*(\S+)/i);
   if (m) {
     let sub = m[1].trim();
     if (!/^https?:\/\//i.test(sub)) sub = dir + sub.replace(/^\/+/, '');
-    const st = await fetchOk(sub);
+    const st = await fetchOk(sub, ref);
     if (!st || !st.includes('#EXT')) return false;
     const seg = firstSegment(st);
     if (seg) {
       let su = seg;
       if (!/^https?:\/\//i.test(su)) su = sub.slice(0, sub.lastIndexOf('/') + 1) + su.replace(/^\/+/, '');
-      if (!(await fetchOk(su))) return false;
+      if (!(await fetchOk(su, ref))) return false;
     }
     return true;
   }
@@ -381,7 +383,7 @@ async function playlistUsable(url) {
   if (seg) {
     let su = seg;
     if (!/^https?:\/\//i.test(su)) su = dir + su.replace(/^\/+/, '');
-    if (!(await fetchOk(su))) return false;
+    if (!(await fetchOk(su, ref))) return false;
   }
   return true;
 }
@@ -401,7 +403,10 @@ export async function resolveServer(server, { useChrome = true } = {}) {
   const isDd = lb.includes('DD');
   const isSb = lb.includes('SB');
   const isJk = lb.includes('JK');
-  const mediaRef = isJk ? 'https://maxstream.org/' : null;
+  // JK (maxstream) cần Referer maxstream.org; LU cũng nhận referer này. SB (StreamHG) bỏ
+  // Referer (gửi jav.guru thì CDN 429/403). Đây chính là header app player không gửi được.
+  const srvRef = isJk ? 'https://maxstream.org/' : (lb.includes('LU') ? 'https://maxstream.org/' : null);
+  const mediaRef = srvRef;
 
   if (isDd) {
     const hop = await curlGet(server.gateway, { referer: REF, timeout: 10000 });
@@ -476,18 +481,14 @@ export async function resolveServer(server, { useChrome = true } = {}) {
     const r = await masterVariantsRaw(cand, mediaRef);
     if (!r || !r.items.length) return null;
     for (const x of r.items) {
-      if (await playlistUsable(x.url)) return { usable: true, item: x };
+      if (await playlistUsable(x.url, mediaRef)) return { usable: true, item: x };
     }
     return { usable: false, item: r.items[0] };
   }));
   const ok = probed.find(p => p && p.usable);
   if (ok) return [ok.item];
-  const alive = probed.find(Boolean);
-  if (alive) return [alive.item];
-  if (links.length === 1) {
-    const isMp4 = /\.mp4(\?|$)/i.test(links[0]);
-    return [{ url: links[0], label: isMp4 ? 'MP4' : 'HLS', kind: isMp4 ? 'mp4' : 'hls' }];
-  }
+  // Không verify được chuỗi phát (CDN 403 theo IP): bỏ hẳn server đó — trả link chết
+  // chỉ làm app bấm vào đen màn rồi timeout.
   return [];
 }
 
@@ -520,10 +521,11 @@ async function sbHost(gateway) {
 // Trả { items, viaRelay } — items = variant (hoặc chính master nếu media playlist 1 level).
 async function masterVariantsRaw(master, referer = REF, max = 3) {
   let url = master, viaRelay = false;
-  let r = await curlGet(url, { referer, timeout: 6000 }).catch(() => null);
-  if (!r || r.status !== 200 || !r.text) {
+  // 403 là chắc chắn (không retry); chỉ thử nhiều Referer nếu lỗi mạng.
+  let r = await curlGet(url, { referer, timeout: 4000 }).catch(() => null);
+  if (!r || !(r.status === 200 && r.text && r.text.includes('#EXT'))) {
     url = cdnUrl(master); viaRelay = true;
-    r = await curlGet(url, { referer, timeout: 8000 }).catch(() => null);
+    r = await curlGet(url, { referer: referer, timeout: 6000 }).catch(() => null);
   }
   if (!r || r.status !== 200 || !r.text || !r.text.includes('#EXT')) return null;
   const found = [];
