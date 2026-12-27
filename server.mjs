@@ -108,6 +108,63 @@ function save(){
 </script></body></html>`;
 }
 
+
+// ===== Media proxy same-origin (/pm?u=<encoded>&r=<encoded>) =====
+// Một số CDN (STREAM VI vidara, JK maxstream) gắn token với IP của máy fetch → function chạy
+// trên Vercel (IP khác client) trả URL client 404/403. Route này để CHÍNH function (cùng IP)
+// fetch playlist/segment rồi trả cho client; playlist HLS được rewrite mọi URI về /pm.
+function pmLink(origin, url, ref) {
+  return `${origin}/pm?u=${encodeURIComponent(url)}${ref ? '&r=' + encodeURIComponent(ref) : ''}`;
+}
+
+function rewritePlaylist(text, baseUrl, origin, ref) {
+  const dir = baseUrl.slice(0, baseUrl.lastIndexOf('/') + 1);
+  return text.split(/\r?\n/).map(line => {
+    const tr = line.replace(/\r$/, '');
+    if (!tr.trim()) return tr;
+    if (tr.startsWith('#')) {
+      return tr.replace(/URI="([^"]+)"/g, (m0, u) => {
+        let abs = u; if (!/^https?:\/\//i.test(abs)) abs = dir + abs.replace(/^\/+/, '');
+        return `URI="${pmLink(origin, abs, ref)}"`;
+      });
+    }
+    let abs = tr.trim(); if (!/^https?:\/\//i.test(abs)) abs = dir + abs.replace(/^\/+/, '');
+    return pmLink(origin, abs, ref);
+  }).join('\n');
+}
+
+async function handlePm(req, res, url) {
+  const target = url.searchParams.get('u');
+  const ref = url.searchParams.get('r') || '';
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (!target || !/^https?:\/\//i.test(target)) { res.statusCode = 400; return res.end('bad url'); }
+  const headers = { 'User-Agent': req.headers['user-agent'] || 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36' };
+  if (req.headers['range']) headers['Range'] = req.headers['range'];
+  if (ref) headers['Referer'] = ref;
+  let up;
+  try {
+    up = await fetch(target, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+  } catch (e) { res.statusCode = 502; return res.end('upstream error'); }
+  const ct = up.headers.get('content-type') || '';
+  const buf = Buffer.from(await up.arrayBuffer());
+  if (/mpegurl|\.m3u8/i.test(ct) || /^#EXTM3U/.test(buf.toString('utf8', 0, 16))) {
+    // Host/protocol từ request hiện tại (Vercel: https + x-forwarded-host; local http://127.0.0.1:3111)
+    const protoNow = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
+    const origin = `${protoNow}://${req.headers['x-forwarded-host'] || req.headers.host || url.host}`;
+    const text = rewritePlaylist(buf.toString('utf8'), target, origin, ref);
+    res.statusCode = up.status;
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.end(text);
+  }
+  res.statusCode = up.status;
+  if (ct) res.setHeader('Content-Type', ct);
+  const cr = up.headers.get('content-range'); if (cr) res.setHeader('Content-Range', cr);
+  const cl = up.headers.get('content-length'); if (cl) res.setHeader('Content-Length', cl);
+  res.setHeader('Cache-Control', 'no-store');
+  return res.end(buf);
+}
+
 function parseExtra(seg) {
   // seg có thể là "search=abc", "genre=vietnam", "skip=24", hoặc kết hợp "search=abc&skip=24"
   const out = {};
@@ -230,6 +287,11 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   const fast = servers.filter(s => !/AV|IV/.test(s.label))
     .sort((a, b) => (order.findIndex(x => a.label.includes(x)) + 1 || 99) - (order.findIndex(x => b.label.includes(x)) + 1 || 99));
   const out = [];
+  // URL CDN gắn token theo IP mỗi máy fetch: VI (vidara s1q2105), JK (maxstream). Khi function
+  // chạy trên Vercel (IP khác client) client sẽ 404/403 → bọc /pm (function fetch cùng IP).
+  const base = `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
+  const isVercel = !!req.headers['x-vercel-id'] || !!process.env.VERCEL;
+  const needProxy = (label, u) => isVercel && /VI|JK|LU/i.test(label) && !/\/pm\?/.test(u);
   // Mốc trả: gom trong ~3.5s. Server nào xong trước trả trước (VI ~1.7s, JK/LU ~2.5s);
   // server chậm (SB hay treo 4-10s) không giữ chân cả request.
   let timer;
@@ -239,7 +301,8 @@ async function handleJavGuruStream(res, req, url, idRaw) {
       const st = await jg.resolveServer(s, { useChrome: false });
       for (const x of st) {
         if (!x.url) continue;
-        out.push({ name: 'JavGuru', title: (x.label || 'Video') + ' · ' + s.label, url: x.url,
+        const finalUrl = needProxy(s.label, x.url) ? pmLink(base, x.url, x.referer || null) : x.url;
+        out.push({ name: 'JavGuru', title: (x.label || 'Video') + ' · ' + s.label, url: finalUrl,
           behaviorHints: { filename: 'video.' + (x.kind === 'mp4' ? 'mp4' : 'm3u8') } });
       }
     } catch (e) {}
@@ -290,6 +353,7 @@ export default async function handler(req, res) {
 
     if (path === '/manifest.json') return json(res, manifest(), 200, 600);
     if (path === '/configure' || path === '/') return html(res, configurePage(req, url), 200);
+    if (path === '/pm' || path.startsWith('/pm/')) return await handlePm(req, res, url);
 
     let m;
     if ((m = path.match(/^\/catalog\/([^/]+)\/([^/]+)(?:\/(.+?))?\.json$/))) {

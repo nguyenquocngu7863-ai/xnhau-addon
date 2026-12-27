@@ -14,6 +14,16 @@ export function htmlDecode(s) {
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n));
 }
 
+// Relay worker CF (egress Cloudflare) — IP Vercel bị xNhau chặn 403 nên đi qua worker.
+const RELAY_BASE = (process.env.XNHAU_RELAY || process.env.JAVGURU_RELAY || 'https://xn-relay.nguyenquocngu7863.workers.dev').replace(/\/+$/, '');
+function relayUrl(url) {
+  try {
+    const u = new URL(url);
+    if (!/xnhau/i.test(u.hostname)) return url;
+    return `${RELAY_BASE}/${u.hostname}${u.pathname}${u.search}`;
+  } catch { return url; }
+}
+
 export async function fetchText(url, cookie = '') {
   const headers = {
     'User-Agent': UA,
@@ -22,9 +32,13 @@ export async function fetchText(url, cookie = '') {
     'Referer': 'https://xnhau.uno/'
   };
   if (cookie) headers['Cookie'] = cookie;
-  const res = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+  let res = await fetch(relayUrl(url), { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+  if (!res.ok) {
+    // 403/000 từ IP hiện tại → thử trực tiếp (khi gọi đã relay) rồi thử relay nếu chưa
+    try { const direct = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) }); if (direct.ok) res = direct; } catch (e) {}
+  }
   if (!res.ok) throw new Error('http ' + res.status + ' ' + url);
-  return { text: await res.text(), url: res.url };
+  return { text: await res.text(), url: url };
 }
 
 // Tìm host hoạt động (đổi domain liên tục): thử danh sách, check HTML có card video
