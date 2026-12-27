@@ -175,6 +175,7 @@ async function handleMeta(res, req, url, type, idRaw) {
     meta: {
       id: 'xnhau:' + id, type: 'movie', name: htmlDecode(title).replace(/\s*-\s*xNhau.*$/i, ''),
       poster: match(pageHtml, /<meta[^>]+property="og:image"[^>]+content="([^"]+)"/) || null,
+      posterShape: 'landscape',
       description: match(pageHtml, /<meta[^>]+property="og:description"[^>]+content="([^"]+)"/) || ''
     }
   }, 200, 600);
@@ -190,7 +191,8 @@ async function handleJavGuruCatalog(res, req, url, extraSeg, forceViews) {
   const items = jg.parseList(html || '');
   const metas = items.map(x => ({
     id: jgIdFor(x.href, x.id),
-    type: 'movie', name: x.name, poster: x.poster || null, posterShape: 'poster',
+    // Ảnh JavGuru vốn landscape (550x374) → khai landscape để Nuvio không ép dọc.
+    type: 'movie', name: x.name, poster: x.poster || null, posterShape: 'landscape',
     description: ''
   }));
   json(res, { metas }, 200, 300);
@@ -212,7 +214,7 @@ async function handleJavGuruMeta(res, req, url, idRaw) {
   const title = (html && html.match(/<title>([^<]+)<\/title>/i) || [])[1] || gid;
   const img = (html && (html.match(/og:image["'\s]+content="([^"]+)"/i) || html.match(/<img[^>]+src="(https?:\/\/[^"]+)"[^>]*alt/i) || []))[1] || null;
   const desc = (html && (html.match(/name="description"\s+content="([^"]+)"/i) || html.match(/og:description["'\s]+content="([^"]+)"/i) || []))[1] || '';
-  json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, description: htmlDecode(desc) } }, 200, 600);
+  json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, posterShape: 'landscape', description: htmlDecode(desc) } }, 200, 600);
 }
 
 async function handleJavGuruStream(res, req, url, idRaw) {
