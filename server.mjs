@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { resolveHost, parseList, buildUri, parseStreams, getDetail, fetchText, htmlDecode, FALLBACK_GENRES } from './xnhau.mjs';
 import * as jg from './javguru.mjs';
 
-const ADDON_ID = 'com.xnhau.nuvio';
+const ADDON_ID = 'com.lampac.nuvio';
 const CATALOG_ID = 'xnhau';
 
 // Cookie người dùng (nhập ở /configure). Lưu in-memory + có thể đặt qua env XNHAU_COOKIE.
@@ -39,15 +39,15 @@ function manifest() {
   return {
     id: ADDON_ID,
     version: '1.0.0',
-    name: 'xNhau',
-    description: 'Xem video xNhau trên Nuvio',
+    name: 'Lampac',
+    description: 'xNhau + JavGuru — phim sex cho Nuvio',
     logo: '',
     types: ['movie'],
-    idPrefixes: ['xnhau:'],
+    idPrefixes: ['xnhau:', 'jg:'],
     resources: [
-      { name: 'catalog', types: ['movie'], idPrefixes: ['xnhau:'] },
-      { name: 'meta', types: ['movie'], idPrefixes: ['xnhau:'] },
-      { name: 'stream', types: ['movie'], idPrefixes: ['xnhau:'] }
+      { name: 'catalog', types: ['movie'], idPrefixes: ['xnhau:', 'jg:'] },
+      { name: 'meta', types: ['movie'], idPrefixes: ['xnhau:', 'jg:'] },
+      { name: 'stream', types: ['movie'], idPrefixes: ['xnhau:', 'jg:'] }
     ],
     catalogs: [
       {
