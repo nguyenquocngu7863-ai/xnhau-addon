@@ -303,9 +303,6 @@ export default async function handler(req, res) {
     }
     res.statusCode = 404;
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('X-Debug-Url', String(req.url || '').slice(0, 200));
-    res.setHeader('X-Debug-Hdrs', Object.keys(req.headers || {}).filter(k => /x-|forward/.test(k)).join(','));
-    res.setHeader('X-Debug-Orig', String(req.headers['x-vercel-original-path'] || req.headers['x-forwarded-uri'] || '').slice(0, 120));
     res.end('not found');
   } catch (e) {
     res.statusCode = 500;
