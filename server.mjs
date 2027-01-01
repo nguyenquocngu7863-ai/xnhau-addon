@@ -28,6 +28,14 @@ function getCookie(req, url) {
   return ENV_COOKIE;
 }
 
+function getJqCookie(url) {
+  try {
+    const b64 = url.searchParams.get('jq_cookie') || url.searchParams.get('jqcookie');
+    if (b64) return Buffer.from(b64, 'base64').toString('utf8').trim();
+  } catch (e) {}
+  return process.env.JAVQUICK_COOKIE || '';
+}
+
 function json(res, obj, status = 200, cache = 300) {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -104,9 +112,12 @@ function manifest() {
 
 function configurePage(req, url) {
   const cookie = getCookie(req, url);
+  const jqCookie = getJqCookie(url);
   const base = `https://${req.headers.host || 'localhost'}`;
   const enc = cookie ? Buffer.from(cookie).toString('base64') : '';
-  const manifestUrl = `${base}/manifest.json` + (enc ? `?cookie=${encodeURIComponent(enc)}` : '');
+  const jqEnc = jqCookie ? Buffer.from(jqCookie).toString('base64') : '';
+  const qp = [enc ? 'cookie=' + encodeURIComponent(enc) : '', jqEnc ? 'jq_cookie=' + encodeURIComponent(jqEnc) : ''].filter(Boolean).join('&');
+  const manifestUrl = `${base}/manifest.json` + (qp ? '?' + qp : '');
   // escape
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -115,18 +126,21 @@ function configurePage(req, url) {
 input,textarea,button{width:100%;padding:10px;margin:8px 0;box-sizing:border-box;background:#222;color:#eee;border:1px solid #444;border-radius:8px}
 button{background:#e91e63;border:none;font-weight:700} code{word-break:break-all;color:#9ee}</style></head>
 <body><h1>Cấu hình xNhau addon</h1>
-<p>Nếu gặp video báo "chỉ thành viên mới xem", dán cookie xNhau (PHPSESSID) để addon gửi kèm hạt request. Không có vẫn dùng bình thường phần lớn video.</p>
+<p>Dán cookie để mở nội dung cần đăng nhập. Cookie chỉ đi từ addon → site, không lộ ra client.</p>
 <label>Cookie xNhau (tuỳ chọn)</label>
-<textarea id="c" rows="3" placeholder="PHPSESSID=...; kt_tcookie=1">${esc(cookie)}</textarea>
+<textarea id="c" rows="2" placeholder="PHPSESSID=...; kt_tcookie=1">${esc(cookie)}</textarea>
+<label>Cookie JavQuick (tuỳ chọn — mở FullHD / Jav Uncensored)</label>
+<textarea id="jq" rows="2" placeholder="_juid=...; _jq_sid=...">${esc(jqCookie)}</textarea>
 <button onclick="save()">Lưu &amp; lấy Manifest URL</button>
 <h3>Manifest URL để thêm vào Nuvio:</h3>
 <div id="url" style="background:#222;padding:10px;border-radius:8px;word-break:break-all"><code>${esc(manifestUrl)}</code></div>
 <p style="font-size:13px;color:#aaa">Hoặc nhập Manifest URL trực tiếp ở trên trong Nuvio: Settings → Content &amp; Discovery → Addons.</p>
 <script>
+function b64(v){return btoa(unescape(encodeURIComponent(v)));}
 function save(){
-  var v=document.getElementById('c').value.trim();
-  var b=btoa(unescape(encodeURIComponent(v)));
-  var u=location.origin+'/manifest.json'+(v?'?cookie='+encodeURIComponent(b):'');
+  var v=document.getElementById('c').value.trim(), jq=document.getElementById('jq').value.trim();
+  var q=[v?'cookie='+encodeURIComponent(b64(v)):'',jq?'jq_cookie='+encodeURIComponent(b64(jq)):''].filter(Boolean).join('&');
+  var u=location.origin+'/manifest.json'+(q?'?'+q:'');
   document.getElementById('url').innerHTML='<code>'+u.replace(/[&<>"']/g,function(ch){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]})+'</code>';
 }
 </script></body></html>`;
@@ -276,7 +290,7 @@ async function handleCatalog(res, req, url, type, catId, extraSeg) {
     const extra = parseExtra(extraSeg);
     const skip = parseInt(extra.skip || '0', 10) || 0;
     const page = Math.floor(skip / 24) + 1;
-    const metas = await jq.catalog({ search: extra.search, category: extra.genre, page });
+    const metas = await jq.catalog({ search: extra.search, category: extra.genre, page, cookie: getJqCookie(url) });
     return json(res, { metas }, 200, 300);
   }
   if (catId === 'javguru' || catId === 'javguru-sort' || catId === 'javguru-tag') {
@@ -304,7 +318,7 @@ async function handleCatalog(res, req, url, type, catId, extraSeg) {
 async function handleMeta(res, req, url, type, idRaw) {
   let id = decodeURIComponent(idRaw);
   if (id.startsWith('jq:')) {
-    const m = await jq.meta(id);
+    const m = await jq.meta(id, getJqCookie(url));
     return json(res, { meta: m || { id, type: 'movie', name: id } }, 200, 600);
   }
   if (id.startsWith('jg:')) return await handleJavGuruMeta(res, req, url, idRaw);
@@ -391,7 +405,7 @@ async function handleJavQuickStream(res, req, url, idRaw) {
   const id = decodeURIComponent(idRaw);
   const protoNow = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
   const base = `${protoNow}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
-  const list = await jq.resolveStreams(id);
+  const list = await jq.resolveStreams(id, getJqCookie(url));
   const streams = list.map((s, i) => ({
     name: 'JavQuick', title: s.title,
     url: s.encrypted ? jqpLink(base, s) : s.url,

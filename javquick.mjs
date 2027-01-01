@@ -52,18 +52,24 @@ function rawGet(url, headers, timeout = 20000, redirect = 'follow', maxHops = 5)
   });
 }
 
-async function fetchHtml(url, marker = '', tries = 2, timeout = 15000) {
+function headers(cookie) {
+  const h = { 'User-Agent': UA, 'Accept': 'text/html,*/*', 'Referer': REF };
+  if (cookie) h['Cookie'] = cookie;
+  return h;
+}
+
+async function fetchHtml(url, marker = '', tries = 2, timeout = 15000, cookie = '') {
   const urls = [relay(url), url];
   for (let i = 0; i < tries; i++) {
     for (const u of urls) {
       try {
-        const r = await fetch(u, { headers: { 'User-Agent': UA, 'Accept': 'text/html,*/*', 'Referer': REF }, signal: AbortSignal.timeout(timeout) });
+        const r = await fetch(u, { headers: headers(cookie), signal: AbortSignal.timeout(timeout) });
         if (r.status === 200) {
           const t = await r.text();
           if (t && (!marker || t.includes(marker))) return t;
         }
       } catch {}
-      const r = await rawGet(u, { 'User-Agent': UA, 'Accept': 'text/html,*/*', 'Referer': REF, 'Connection': 'close' }, timeout);
+      const r = await rawGet(u, { ...headers(cookie), 'Connection': 'close' }, timeout);
       if (r.status === 200 && r.text && (!marker || r.text.includes(marker))) return r.text;
     }
     if (i < tries - 1) await new Promise(r => setTimeout(r, 250));
@@ -104,8 +110,8 @@ function detailUrlOf(id) {
   return /^https?:\/\//i.test(gid) ? gid.replace(/\/+$/, '') : `${HOST}/movie/${gid}`;
 }
 
-export async function catalog({ search, category, page = 1 } = {}) {
-  const html = await fetchHtml(buildUri({ search, category, page }), '<article', 2, 15000);
+export async function catalog({ search, category, page = 1, cookie = '' } = {}) {
+  const html = await fetchHtml(buildUri({ search, category, page }), '<article', 2, 15000, cookie);
   if (!html) return [];
   const metas = [], seen = new Set();
   const rx = /<article[^>]*>([\s\S]*?)<\/article>/gi;
@@ -140,8 +146,8 @@ export async function genres() {
   return out;
 }
 
-export async function meta(id) {
-  const html = await fetchHtml(detailUrlOf(id), 'video-source-list', 2, 15000);
+export async function meta(id, cookie = '') {
+  const html = await fetchHtml(detailUrlOf(id), 'video-source-list', 2, 15000, cookie);
   if (!html) return null;
   const tm = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/);
   const name = tm ? htmlDecode(tm[1].replace(/\|?\s*JAV Quick\s*$/i, '').trim()) : id;
@@ -216,37 +222,14 @@ function parseSources(html, detail) {
   return fmts;
 }
 
-export async function streams(id) {
-  const detail = detailUrlOf(id);
-  const html = await fetchHtml(detail, 'video-source-list', 2, 15000);
-  if (!html) return [];
-  const sources = parseSources(html, detail);
-  if (!sources.length) return [];
-  const out = [];
-  await Promise.all(sources.slice(0, 6).map(async (s) => {
-    try {
-      const r = await rawGet(relay(`${HOST}/watch?token=${encodeURIComponent((html.match(/id="video-player"[^>]*data-id="([^"]+)"/) || [])[1] || '')}`),
-        { 'User-Agent': UA, 'Accept': '*/*', 'Referer': detail }, 12000);
-      if (r.status !== 200) return;
-      const w = parseWatch(r.text);
-      if (!w || !w.urls.length) return;
-      const title = `${s.fmt} P${s.p}`;
-      if (w.iv) {
-        out.push({ title, encrypted: true, iv: w.iv, ticket: w.ticket, urls: w.urls,
-          blockSize: w.blockSize, chunkSize: w.chunkSize, numChunks: w.numChunks, urlTemplate: w.urlTemplate });
-      } else {
-        out.push({ title, encrypted: false, url: w.urls[0] });
-      }
-    } catch {}
-  }));
-  // Nếu trang chỉ có 1 data-id thì vòng trên lặp cùng token — resolve 1 lần rồi map cho mọi part.
-  return out;
+export async function streams(id, cookie = '') {
+  return await resolveStreams(id, cookie);
 }
 
 // Resolve tất cả part: mỗi part (type/p) có data-id riêng trong detail HTML.
-export async function resolveStreams(id) {
+export async function resolveStreams(id, cookie = '') {
   const detail = detailUrlOf(id);
-  const html = await fetchHtml(detail, 'video-source-list', 2, 15000);
+  const html = await fetchHtml(detail, 'video-source-list', 2, 15000, cookie);
   if (!html) return [];
   const sources = parseSources(html, detail);
   if (!sources.length) return [];
@@ -258,12 +241,12 @@ export async function resolveStreams(id) {
   const out = [];
   await Promise.all(list.map(async (s) => {
     try {
-      const page = s.href === detail ? html : await fetchHtml(s.href, 'video-source-list', 1, 12000);
+      const page = s.href === detail ? html : await fetchHtml(s.href, 'video-source-list', 1, 12000, cookie);
       if (!page) return;
       const dm = page.match(/id="video-player"[^>]*data-id="([^"]+)"/);
       if (!dm || !dm[1]) return;
       const r = await rawGet(relay(`${HOST}/watch?token=${encodeURIComponent(dm[1])}`),
-        { 'User-Agent': UA, 'Accept': '*/*', 'Referer': s.href }, 12000);
+        { 'User-Agent': UA, 'Accept': '*/*', 'Referer': s.href, ...(cookie ? { 'Cookie': cookie } : {}) }, 12000);
       if (r.status !== 200) return;
       const w = parseWatch(r.text);
       if (!w || !w.urls.length) return;
