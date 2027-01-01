@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import { resolveHost, parseList, buildUri, parseStreams, getDetail, fetchText, htmlDecode, FALLBACK_GENRES } from './xnhau.mjs';
 import * as jg from './javguru.mjs';
+import * as jq from './javquick.mjs';
 
 const ADDON_ID = 'com.lampac.nuvio';
 const CATALOG_ID = 'xnhau';
@@ -11,6 +12,13 @@ const CATALOG_ID = 'xnhau';
 // Vercel serverless không có file storage bền → cookie lưu localStorage phía browser,
 // mỗi request gửi kèm query ?cookie=<base64 cookie> (addon URL gắn config).
 const ENV_COOKIE = process.env.XNHAU_COOKIE || '';
+
+// JavQuick genre options (top 100 slug đúng định dạng genre/<id>/<slug>).
+const JQ_GENRES = [
+  'genre/QxHGjE/solowork', 'genre/GVWkCw/creampie', 'genre/BJiygps/big-tits',
+  'genre/BcEqYww/married-woman', 'genre/DFiQTPU/mature-woman', 'genre/javuncensored/jav-uncensored',
+  'genre/Ljbfjc/beautiful-girl', 'genre/ogWFog/4hr', 'genre/BMPngcQ/slut', 'genre/BHCJmMg/amateur'
+];
 
 function getCookie(req, url) {
   try {
@@ -40,14 +48,14 @@ function manifest() {
     id: ADDON_ID,
     version: '1.0.0',
     name: 'Lampac',
-    description: 'xNhau + JavGuru — phim sex cho Nuvio',
+    description: 'xNhau + JavGuru + JavQuick — phim sex cho Nuvio',
     logo: '',
     types: ['movie'],
-    idPrefixes: ['xnhau:', 'jg:'],
+    idPrefixes: ['xnhau:', 'jg:', 'jq:'],
     resources: [
-      { name: 'catalog', types: ['movie'], idPrefixes: ['xnhau:', 'jg:'] },
-      { name: 'meta', types: ['movie'], idPrefixes: ['xnhau:', 'jg:'] },
-      { name: 'stream', types: ['movie'], idPrefixes: ['xnhau:', 'jg:'] }
+      { name: 'catalog', types: ['movie'], idPrefixes: ['xnhau:', 'jg:', 'jq:'] },
+      { name: 'meta', types: ['movie'], idPrefixes: ['xnhau:', 'jg:', 'jq:'] },
+      { name: 'stream', types: ['movie'], idPrefixes: ['xnhau:', 'jg:', 'jq:'] }
     ],
     catalogs: [
       {
@@ -55,6 +63,14 @@ function manifest() {
         extra: [
           { name: 'search' },
           { name: 'genre', options: FALLBACK_GENRES },
+          { name: 'skip' }
+        ]
+      },
+      {
+        type: 'movie', id: 'javquick', name: 'JavQuick Mới nhất',
+        extra: [
+          { name: 'search' },
+          { name: 'genre', options: JQ_GENRES },
           { name: 'skip' }
         ]
       },
@@ -256,6 +272,13 @@ function jgId(href) {
 }
 
 async function handleCatalog(res, req, url, type, catId, extraSeg) {
+  if (catId === 'javquick') {
+    const extra = parseExtra(extraSeg);
+    const skip = parseInt(extra.skip || '0', 10) || 0;
+    const page = Math.floor(skip / 24) + 1;
+    const metas = await jq.catalog({ search: extra.search, category: extra.genre, page });
+    return json(res, { metas }, 200, 300);
+  }
   if (catId === 'javguru' || catId === 'javguru-sort' || catId === 'javguru-tag') {
     return await handleJavGuruCatalog(res, req, url, extraSeg, catId === 'javguru-sort');
   }
@@ -280,6 +303,10 @@ async function handleCatalog(res, req, url, type, catId, extraSeg) {
 
 async function handleMeta(res, req, url, type, idRaw) {
   let id = decodeURIComponent(idRaw);
+  if (id.startsWith('jq:')) {
+    const m = await jq.meta(id);
+    return json(res, { meta: m || { id, type: 'movie', name: id } }, 200, 600);
+  }
   if (id.startsWith('jg:')) return await handleJavGuruMeta(res, req, url, idRaw);
   if (id.startsWith('xnhau:')) id = id.slice(6);
   const cookie = getCookie(req, url);
@@ -352,6 +379,27 @@ async function handleJavGuruMeta(res, req, url, idRaw) {
   json(res, { meta: { id: 'jg:' + gid, type: 'movie', name: htmlDecode(title), poster: img, posterShape: 'landscape', description: htmlDecode(desc), genres, links } }, 200, 600);
 }
 
+function jqpLink(origin, s) {
+  const p = new URLSearchParams({ u: s.urls[0], iv: s.iv || '', b: String(s.blockSize || 6291456) });
+  if (s.chunkSize) p.set('s', String(s.chunkSize));
+  if (s.numChunks) p.set('n', String(s.numChunks));
+  if (s.urlTemplate) p.set('t', s.urlTemplate);
+  return `${origin}/jqp?${p.toString()}`;
+}
+
+async function handleJavQuickStream(res, req, url, idRaw) {
+  const id = decodeURIComponent(idRaw);
+  const protoNow = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
+  const base = `${protoNow}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
+  const list = await jq.resolveStreams(id);
+  const streams = list.map((s, i) => ({
+    name: 'JavQuick', title: s.title,
+    url: s.encrypted ? jqpLink(base, s) : s.url,
+    behaviorHints: { filename: `video${i}.mp4` }
+  }));
+  json(res, { streams }, 200, 120);
+}
+
 async function handleJavGuruStream(res, req, url, idRaw) {
   let id = decodeURIComponent(idRaw);
   const gid = id.startsWith('jg:') ? id.slice(3) : id;
@@ -403,6 +451,7 @@ function match(s, rx) { const m = s.match(rx); return m ? m[1] : null; }
 
 async function handleStream(res, req, url, type, idRaw) {
   const id = decodeURIComponent(idRaw);
+  if (id.startsWith('jq:')) return await handleJavQuickStream(res, req, url, idRaw);
   if (id.startsWith('jg:')) return await handleJavGuruStream(res, req, url, idRaw);
   const cookie = getCookie(req, url);
   const real = id.startsWith('xnhau:') ? id.slice(6) : id;
@@ -439,6 +488,7 @@ export default async function handler(req, res) {
     if (path === '/manifest.json') return json(res, manifest(), 200, 600);
     if (path === '/configure' || path === '/') return html(res, configurePage(req, url), 200);
     if (path === '/pm' || path.startsWith('/pm/')) return await handlePm(req, res, url);
+    if (path === '/jqp' || path.startsWith('/jqp/')) return await jq.handleJqp(req, res, url);
 
     let m;
     if ((m = path.match(/^\/catalog\/([^/]+)\/([^/]+)(?:\/(.+?))?\.json$/))) {
