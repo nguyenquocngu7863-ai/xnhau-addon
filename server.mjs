@@ -380,7 +380,7 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   // Mốc trả: gom trong ~3.5s. Server nào xong trước trả trước (VI ~1.7s, JK/LU ~2.5s);
   // server chậm (SB hay treo 4-10s) không giữ chân cả request.
   let timer;
-  const deadline = new Promise(r => { timer = setTimeout(r, 8000); });
+  const deadline = new Promise(r => { timer = setTimeout(r, 16000); });
   await Promise.race([Promise.all(fast.map(async (s) => {
     try {
       const st = await jg.resolveServer(s, { useChrome: false });
