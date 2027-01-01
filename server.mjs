@@ -373,7 +373,7 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   // Local: client (phone/PC cùng IP nhà) tải LU/JK bị CDN 403 → cũng phải bọc /pm (function
   // fetch có relay fallback). DD cũng qua /pm để kèm Referer embed (Dood đòi Referer).
   // VI direct client 200 (token gắn IP nhà) nên chỉ proxy khi trên Vercel.
-  const needProxy = (label, u) => !/\/pm\?/.test(u) && (
+  const needProxy = (label, u) => !/\/pm\?/.test(u) && !/xn-relay\./.test(u) && (
     /DD|JK|LU/i.test(label) || (isVercel && /VI/i.test(label)) ||
     /latencywriter-uplink\.com|\/engine\/hls/i.test(u)
   );

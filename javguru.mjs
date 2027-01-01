@@ -444,36 +444,42 @@ export async function chromeResolve(pageUrl, referer = REF, mode = 'jc') {
 // Kết quả: [{ url, label, referer }] (đã tách variant nếu master 2 level).
 // Resolve xong vẫn phải chơi được từ máy client: playlist (master → variant → segment
 // đầu tiên) phải trả 200. 200 trực tiếp = client tự tải; 200 qua relay = client tải qua worker.
-async function fetchOk(url, ref = null) {
+async function fetchOk(url, ref = null, timeout = 4500) {
   const h = { 'User-Agent': UA, Accept: '*/*', Connection: 'close' };
   if (ref) h['Referer'] = ref;
-  const r = await rawGet(url, h, 4500, 'follow');
+  const r = await rawGet(url, h, timeout, 'follow');
   return r.status === 200 ? r.text : null;
 }
 
 // Segment đầu tiên tải được: GET Range 0-1023 (nhanh, không tải cả MB).
-async function segOk(url, ref = null) {
+async function segOk(url, ref = null, timeout = 4500) {
   const h = { 'User-Agent': UA, Accept: '*/*', Range: 'bytes=0-1023', Connection: 'close' };
   if (ref) h['Referer'] = ref;
-  const r = await rawGet(url, h, 4500, 'follow');
+  const r = await rawGet(url, h, timeout, 'follow');
   return r.status === 200 || r.status === 206;
 }
 
 async function playlistUsable(url, ref = null) {
-  const t = await fetchOk(url, ref);
+  // JK/maxstream: CDN chặn IP Vercel, thử relay __rw=1 ngay (cùng egress CF đã verify
+  // master→variant→segment 206), timeout 7s thay vì 4.5s để không rơi khỏi deadline.
+  const isJk = /maxstream\.org|\/hls2\//i.test(url);
+  const tryUrl = isJk ? cdnUrl(url) : url;
+  const refTry = isJk ? (ref || 'https://maxstream.org/') : ref;
+  const to = isJk ? 7000 : 4500;
+  const t = await fetchOk(tryUrl, refTry, to);
   if (!t || !t.includes('#EXT')) return false;
-  const dir = url.slice(0, url.lastIndexOf('/') + 1);
+  const dir = tryUrl.slice(0, tryUrl.lastIndexOf('/') + 1);
   const m = t.match(/#EXT-X-STREAM-INF:[^\r\n]*\r?\n\s*(\S+)/i);
   if (m) {
     let sub = m[1].trim();
     if (!/^https?:\/\//i.test(sub)) sub = dir + sub.replace(/^\/+/, '');
-    const st = await fetchOk(sub, ref);
+    const st = await fetchOk(sub, refTry, to);
     if (!st || !st.includes('#EXT')) return false;
     const seg = firstSegment(st);
     if (seg) {
       let su = seg;
       if (!/^https?:\/\//i.test(su)) su = sub.slice(0, sub.lastIndexOf('/') + 1) + su.replace(/^\/+/, '');
-      if (!(await segOk(su, ref))) return false;
+      if (!(await segOk(su, refTry, to))) return false;
     }
     return true;
   }
@@ -481,7 +487,7 @@ async function playlistUsable(url, ref = null) {
   if (seg) {
     let su = seg;
     if (!/^https?:\/\//i.test(su)) su = dir + su.replace(/^\/+/, '');
-    if (!(await segOk(su, ref))) return false;
+    if (!(await segOk(su, refTry, to))) return false;
   }
   return true;
 }
@@ -641,11 +647,16 @@ async function sbHost(gateway) {
 // Trả { items, viaRelay } — items = variant (hoặc chính master nếu media playlist 1 level).
 async function masterVariantsRaw(master, referer = REF, max = 3) {
   let url = master, viaRelay = false;
-  // 403 là chắc chắn (không retry); chỉ thử nhiều Referer nếu lỗi mạng.
-  let r = await curlGet(url, { referer, timeout: 4000 }).catch(() => null);
-  if (!r || !(r.status === 200 && r.text && r.text.includes('#EXT'))) {
+  // JK/maxstream: IP Vercel bị CDN chặn/làm chậm → đi thẳng relay __rw=1 (kèm __rw
+  // để mọi URI trong playlist, kể cả EXT-X-KEY, cũng đi qua relay).
+  if (/maxstream\.org|\/hls2\//i.test(master)) {
     url = cdnUrl(master); viaRelay = true;
-    r = await curlGet(url, { referer: referer, timeout: 6000 }).catch(() => null);
+  }
+  let r = await curlGet(url, { referer, timeout: 6000 }).catch(() => null);
+  if (!r || !(r.status === 200 && r.text && r.text.includes('#EXT'))) {
+    const alt = viaRelay ? master : cdnUrl(master);
+    r = await curlGet(alt, { referer, timeout: 6000 }).catch(() => null);
+    url = alt; viaRelay = !viaRelay;
   }
   if (!r || r.status !== 200 || !r.text || !r.text.includes('#EXT')) return null;
   const found = [];
