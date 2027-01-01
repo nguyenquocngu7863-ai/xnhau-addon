@@ -374,7 +374,8 @@ async function handleJavGuruStream(res, req, url, idRaw) {
   // fetch có relay fallback). DD cũng qua /pm để kèm Referer embed (Dood đòi Referer).
   // VI direct client 200 (token gắn IP nhà) nên chỉ proxy khi trên Vercel.
   const needProxy = (label, u) => !/\/pm\?/.test(u) && (
-    /DD|JK|LU/i.test(label) || (isVercel && /VI/i.test(label))
+    /DD|JK|LU/i.test(label) || (isVercel && /VI/i.test(label)) ||
+    /latencywriter-uplink\.com|\/engine\/hls/i.test(u)
   );
   // Mốc trả: gom trong ~3.5s. Server nào xong trước trả trước (VI ~1.7s, JK/LU ~2.5s);
   // server chậm (SB hay treo 4-10s) không giữ chân cả request.
