@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { resolveHost, parseList, buildUri, parseStreams, getDetail, fetchText, htmlDecode, FALLBACK_GENRES } from './xnhau.mjs';
 import * as jg from './javguru.mjs';
 import * as jq from './javquick.mjs';
+import * as vs from './vsmov.mjs';
 
 const ADDON_ID = 'com.lampac.nuvio';
 const CATALOG_ID = 'xnhau';
@@ -58,12 +59,13 @@ function manifest() {
     name: 'Lampac',
     description: 'xNhau + JavGuru + JavQuick — phim sex cho Nuvio',
     logo: '',
-    types: ['movie'],
-    idPrefixes: ['xnhau:', 'jg:', 'jq:'],
+    types: ['movie', 'series'],
+    idPrefixes: ['xnhau:', 'jg:', 'jq:', 'tt'],
     resources: [
       { name: 'catalog', types: ['movie'], idPrefixes: ['xnhau:', 'jg:', 'jq:'] },
       { name: 'meta', types: ['movie'], idPrefixes: ['xnhau:', 'jg:', 'jq:'] },
-      { name: 'stream', types: ['movie'], idPrefixes: ['xnhau:', 'jg:', 'jq:'] }
+      { name: 'stream', types: ['movie'], idPrefixes: ['xnhau:', 'jg:', 'jq:'] },
+      { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }
     ],
     catalogs: [
       {
@@ -463,8 +465,17 @@ async function handleJavGuruStream(res, req, url, idRaw) {
 
 function match(s, rx) { const m = s.match(rx); return m ? m[1] : null; }
 
+async function handleVsmovStream(res, req, url, type, idRaw) {
+  const id = decodeURIComponent(idRaw);
+  const protoNow = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
+  const base = `${protoNow}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
+  const streams = await vs.streams({ type, id, base });
+  json(res, { streams }, 200, 120);
+}
+
 async function handleStream(res, req, url, type, idRaw) {
   const id = decodeURIComponent(idRaw);
+  if (/^tt\d+/i.test(id)) return await handleVsmovStream(res, req, url, type, idRaw);
   if (id.startsWith('jq:')) return await handleJavQuickStream(res, req, url, idRaw);
   if (id.startsWith('jg:')) return await handleJavGuruStream(res, req, url, idRaw);
   const cookie = getCookie(req, url);
@@ -503,6 +514,8 @@ export default async function handler(req, res) {
     if (path === '/configure' || path === '/') return html(res, configurePage(req, url), 200);
     if (path === '/pm' || path.startsWith('/pm/')) return await handlePm(req, res, url);
     if (path === '/jqp' || path.startsWith('/jqp/')) return await jq.handleJqp(req, res, url);
+    if (path === '/vsm/p') return await vs.handlePlaylist(req, res, url);
+    if (path === '/vsm/s') return await vs.handleSeg(req, res, url);
 
     let m;
     if ((m = path.match(/^\/catalog\/([^/]+)\/([^/]+)(?:\/(.+?))?\.json$/))) {
