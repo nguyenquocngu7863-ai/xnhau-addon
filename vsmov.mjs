@@ -161,18 +161,23 @@ async function resolveDetail({ type, ttId, season, episode }) {
   }
 
   const byImdb = candidates.filter(x => String((x.imdb && x.imdb.id) || '').toLowerCase() === ttId.toLowerCase());
-  const byName = candidates.filter(x => {
-    if (year && x.year && Math.abs(Number(x.year) - year) > 1) return false;
-    const n = norm(x.name), o = norm(x.origin_name);
-    return titles.some(t => { const nt = norm(t); return nt && (n === nt || o === nt); });
-  });
-  const ordered = [...byImdb, ...byName.filter(x => !byImdb.includes(x)), ...candidates];
+  const titleNorms = new Set(titles.map(norm).filter(Boolean));
+  const yearOk = (y) => !year || !Number(y) || Math.abs(Number(y) - year) <= 1;
+  const nameOk = (x) => titleNorms.has(norm(x.name)) || titleNorms.has(norm(x.origin_name));
+  const byName = candidates.filter(x => nameOk(x) && yearOk(x.year));
+  // Không khớp imdb/tên+năm thì KHÔNG lấy bừa ứng viên khác (tránh Dune 2021 → Dune 2026 CAM).
+  const ordered = [...byImdb, ...byName.filter(x => !byImdb.includes(x))];
+  if (!ordered.length) return null;
 
   for (const item of ordered.slice(0, 6)) {
     const detail = await detailApi(item.slug);
     if (!detail || !detail.movie || !Array.isArray(detail.episodes) || !detail.episodes.length) continue;
-    const isSeries = String(detail.movie.type || '').toLowerCase() === 'series';
+    const m = detail.movie;
+    const isSeries = String(m.type || '').toLowerCase() === 'series';
     if (isSeries !== wantSeries) continue;
+    const detailImdb = String((m.imdb && m.imdb.id) || '').toLowerCase();
+    const exact = detailImdb ? detailImdb === ttId.toLowerCase() : (nameOk(m) && yearOk(m.year));
+    if (!exact) continue;
     return detail;
   }
   return null;
