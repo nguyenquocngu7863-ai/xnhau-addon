@@ -313,43 +313,83 @@ function ctrFor(iv, blockIndex) {
   return ctr;
 }
 
-function aesCtrSlice(cipher, iv, blockSize, fileOffset) {
-  const base = Math.floor(fileOffset / blockSize) * blockSize;
-  const ctr = ctrFor(iv, Math.floor(base / 16));
-  if (!ctr) return null;
-  const d = crypto.createDecipheriv('aes-128-ctr', ENC_KEY, ctr);
-  d.setAutoPadding(false);
-  return Buffer.concat([d.update(cipher), d.final()]);
+// Decrypt streaming theo lát: counter khởi tạo tại block 16B chứa absOffset,
+// bỏ đúng inKs byte keystream đầu (feed zero) — đúng cả khi chunk/Range lệch
+// biên 16B, không cắt mất byte plaintext. Chia lát nếu vắt qua mốc blockSize.
+function aesCtrAt(buf, ivBytes, blockSize, absOffset) {
+  const pieces = [];
+  let pos = absOffset, off = 0;
+  while (off < buf.length) {
+    const blockStart = Math.floor(pos / blockSize) * blockSize;
+    const blockEnd = blockStart + blockSize;
+    const take = Math.min(buf.length - off, blockEnd - pos);
+    const piece = buf.subarray(off, off + take);
+    const inKs = pos % 16;
+    const base = pos - inKs;
+    const blk = Math.floor((base - blockStart) / 16);
+    const ctr = ctrForBytes(ivBytes, blk);
+    const d = crypto.createDecipheriv('aes-128-ctr', ENC_KEY, ctr);
+    d.setAutoPadding(false);
+    if (inKs) d.update(Buffer.alloc(inKs));
+    pieces.push(d.update(piece), d.final());
+    pos += take;
+    off += take;
+  }
+  return pieces.length === 1 ? pieces[0] : Buffer.concat(pieces);
 }
 
-function upstreamRange(url, range, timeout = 20000) {
+function ctrForBytes(ivBytes, blockIndex) {
+  const ctr = Buffer.alloc(16);
+  ctr.set(ivBytes);
+  let n = BigInt(blockIndex);
+  for (let i = 15; i >= 0 && n > 0n; i--) {
+    const sum = BigInt(ctr[i]) + (n & 255n);
+    ctr[i] = Number(sum & 255n);
+    n = (n >> 8n) + (sum >> 8n);
+  }
+  return ctr;
+}
+
+function upstreamStream(url, headers, timeout = 20000, hops = 0) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
-    const go = (u, hops) => {
+    const go = (u, hop) => {
       let p;
       try { p = new URL(u); } catch { return finish(null); }
       const lib = p.protocol === 'http:' ? http : https;
-      const req = lib.request({
+      const r = lib.request({
         hostname: p.hostname, port: p.port || undefined,
-        path: p.pathname + p.search, method: 'GET',
-        headers: { 'User-Agent': UA, 'Accept': '*/*', 'Referer': REF, 'Range': range },
+        path: p.pathname + p.search, method: 'GET', headers,
         servername: p.hostname, timeout
       }, (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hops < 4) {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hop < 4) {
           res.resume();
-          return go(new URL(res.headers.location, u).toString(), hops + 1);
+          return go(new URL(res.headers.location, u).toString(), hop + 1);
         }
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => finish({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks), url: u }));
+        finish({ status: res.statusCode, headers: res.headers, stream: res });
       });
-      req.on('timeout', () => { req.destroy(); finish(null); });
-      req.on('error', () => finish(null));
-      req.end();
+      r.on('timeout', () => { r.destroy(); finish(null); });
+      r.on('error', () => finish(null));
+      r.end();
     };
-    go(url, 0);
+    go(url, hops);
   });
+}
+
+async function probeTotal(url, tpl, cs, nc) {
+  if (tpl && cs > 0 && nc > 0) return nc * cs;
+  const up = await upstreamStream(url, { 'User-Agent': UA, 'Accept': '*/*', 'Referer': REF, 'Range': 'bytes=0-0' });
+  if (!up || (up.status !== 200 && up.status !== 206)) { if (up) up.stream.resume(); return null; }
+  let total = null;
+  const cr = up.headers['content-range'];
+  if (cr) {
+    const m = cr.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/);
+    if (m && m[3] !== '*') total = parseInt(m[3], 10);
+  }
+  if (!total && up.headers['content-length']) total = parseInt(up.headers['content-length'], 10);
+  up.stream.resume();
+  return total;
 }
 
 export async function handleJqp(req, res, url) {
@@ -361,48 +401,107 @@ export async function handleJqp(req, res, url) {
   const tpl = url.searchParams.get('t') || '';
   res.setHeader('Access-Control-Allow-Origin', '*');
   if (!target || !/^https?:\/\//i.test(target) || !iv) { res.statusCode = 400; return res.end('bad url'); }
-
-  const range = req.headers['range'] || 'bytes=0-';
-  const rm = range.match(/bytes=(\d+)-(\d*)/);
-  const start = rm ? parseInt(rm[1], 10) : 0;
-  const endReq = rm && rm[2] ? parseInt(rm[2], 10) : null;
-
-  let chunkUrl = target, chunkIdx = 0, localStart = start, buf = null, total = null;
-  if (tpl && cs > 0) {
-    chunkIdx = Math.floor(start / cs);
-    localStart = start - chunkIdx * cs;
-    chunkUrl = tpl.replace('{chunk}', String(chunkIdx));
+  const ivBytes = Buffer.from(iv, 'ascii');
+  if (ivBytes.length !== 16) { res.statusCode = 400; return res.end('bad iv'); }
+  if (req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+    res.statusCode = 204;
+    return res.end();
   }
-  const up = await upstreamRange(chunkUrl, tpl ? 'bytes=0-' : range, 20000);
-  if (!up || (up.status !== 200 && up.status !== 206)) {
-    res.statusCode = 502;
-    return res.end('upstream ' + (up ? up.status : 0));
-  }
-  let sourceStart = 0;
-  const cr = up.headers['content-range'];
-  if (cr) {
-    const m = cr.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/);
-    if (m) {
-      sourceStart = parseInt(m[1], 10);
-      if (m[3] !== '*') total = parseInt(m[3], 10);
+
+  const hasTpl = !!(tpl && cs > 0);
+  const total = await probeTotal(target, tpl, cs, nc);
+  if (total === null || total <= 0) { res.statusCode = 502; return res.end('upstream size unknown'); }
+
+  // Parse Range của client: hỗ trợ bytes=a-b, bytes=a-, bytes=-n.
+  const rangeHdr = String(req.headers['range'] || '');
+  let start = 0, end = total - 1, hasRange = false, unsatisfiable = false;
+  const m = rangeHdr.match(/bytes\s*=\s*(\d*)\s*-\s*(\d*)/i);
+  if (m && (m[1] !== '' || m[2] !== '')) {
+    hasRange = true;
+    if (m[1] === '') {
+      const n = parseInt(m[2], 10);
+      if (!Number.isFinite(n) || n <= 0) unsatisfiable = true;
+      else { start = Math.max(0, total - n); end = total - 1; }
+    } else {
+      start = parseInt(m[1], 10);
+      if (m[2] !== '') end = Math.min(parseInt(m[2], 10), total - 1);
+      if (!Number.isFinite(start) || start >= total || end < start) unsatisfiable = true;
     }
   }
-  if (tpl && cs > 0 && nc > 0) total = nc * cs;
-  else if (!total && up.headers['content-length']) total = sourceStart + parseInt(up.headers['content-length'], 10);
-
-  const wantEnd = endReq !== null ? endReq : (total !== null && !tpl ? total - 1 : Math.min(localStart + 1024 * 1024 - 1, up.buf.length - 1));
-  const from = Math.max(0, localStart - sourceStart);
-  const localEnd = Math.min(wantEnd - (start - localStart), up.buf.length - 1);
-  const slice = up.buf.subarray(from, localEnd + 1);
-  const plain = aesCtrSlice(slice, iv, bs, chunkIdx * cs + localStart);
-  if (!plain) { res.statusCode = 500; return res.end('bad iv'); }
-
-  const fileStart = start, fileEnd = start + plain.length - 1;
-  res.statusCode = 206;
+  // Mỗi response tối đa 4MB: Vercel cắt function ở 60s, stream nguyên file (hàng trăm MB)
+  // sẽ đứt giữa chừng. Trả 206 từng khúc kèm Content-Range tổng → player tự xin tiếp.
+  const MAX_SLICE = 4 * 1024 * 1024;
+  if (!unsatisfiable && end - start + 1 > MAX_SLICE) end = start + MAX_SLICE - 1;
   res.setHeader('Content-Type', 'video/mp4');
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Content-Range', `bytes ${fileStart}-${fileEnd}/${total ?? '*'}`);
-  res.setHeader('Content-Length', String(plain.length));
   res.setHeader('Cache-Control', 'no-store');
-  res.end(plain);
+  if (unsatisfiable) {
+    res.statusCode = 416;
+    res.setHeader('Content-Range', `bytes */${total}`);
+    res.setHeader('Content-Length', '0');
+    return res.end();
+  }
+  const partial = hasRange || end < total - 1;
+  res.statusCode = partial ? 206 : 200;
+  if (partial) res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+  res.setHeader('Content-Length', String(end - start + 1));
+  if (req.method === 'HEAD') return res.end();
+
+  try {
+    let pos = start;
+    while (pos <= end) {
+      let chunkUrl = target, chunkIdx = 0, localStart = pos;
+      if (hasTpl) {
+        chunkIdx = Math.floor(pos / cs);
+        localStart = pos - chunkIdx * cs;
+        chunkUrl = tpl.replace('{chunk}', String(chunkIdx));
+      }
+      const chunkEnd = hasTpl ? Math.min(end, (chunkIdx + 1) * cs - 1) : end;
+      const upRange = `bytes=${localStart}-${chunkEnd - chunkIdx * cs}`;
+      const up = await upstreamStream(chunkUrl, {
+        'User-Agent': UA, 'Accept': '*/*', 'Referer': REF, 'Range': upRange
+      });
+      if (!up || (up.status !== 200 && up.status !== 206)) {
+        if (up) up.stream.resume();
+        if (!res.headersSent) { res.statusCode = 502; return res.end('upstream ' + (up ? up.status : 0)); }
+        return res.destroy();
+      }
+      // Upstream có thể trả 200 toàn file dù xin Range → bỏ qua phần đầu.
+      let srcOff = localStart;
+      const cr = up.headers['content-range'];
+      if (cr) {
+        const mm = cr.match(/bytes\s+(\d+)-(\d+)\//);
+        if (mm) srcOff = parseInt(mm[1], 10);
+      } else if (up.status === 200) srcOff = 0;
+      const skip = Math.max(0, localStart - srcOff);
+      let remainSkip = skip;
+      let absOff = chunkIdx * cs + srcOff + skip;
+      const want = chunkEnd - pos + 1;
+      let sent = 0;
+      for await (const chunk of up.stream) {
+        let buf = chunk;
+        if (remainSkip > 0) {
+          if (buf.length <= remainSkip) { remainSkip -= buf.length; absOff += buf.length; continue; }
+          buf = buf.subarray(remainSkip);
+          absOff += remainSkip;
+          remainSkip = 0;
+        }
+        // Chỉ lấy đủ phần client xin trong chunk này.
+        const room = want - sent;
+        if (room <= 0) break;
+        if (buf.length > room) buf = buf.subarray(0, room);
+        const out = aesCtrAt(buf, ivBytes, bs, absOff);
+        absOff += out.length;
+        sent += out.length;
+        if (!res.write(out)) await new Promise(r => res.once('drain', r));
+      }
+      pos = chunkEnd + 1;
+    }
+    res.end();
+  } catch (e) {
+    if (!res.headersSent) { res.statusCode = 502; return res.end('stream error'); }
+    res.destroy();
+  }
 }
