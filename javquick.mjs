@@ -193,33 +193,51 @@ function parseWatch(body) {
   };
 }
 
-function parseSources(html, detail) {
+function stripTags(s) {
+  return htmlDecode(String(s || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+// Markup detail mới (2027-01): 1 block video-format, tab chất lượng (role="tab": HD /
+// FullHD / Uncensored) + nút part (a.video-source-btn, data-source-btn="part-N").
+// Tab/part đang chọn có href="#" (data-id của trang hiện tại); cái khác href="?type=...&p=N".
+function parsePageSources(html, pageUrl) {
   const i = html.indexOf('video-source-list');
+  if (i < 0) return { sources: [], otherTabs: [] };
   const end = html.indexOf('favorite-movie-btn', i);
-  const seg = html.slice(i, end > i ? end : i + 12000);
-  const fmts = [];
-  const rx = /<div class="video-format[^"]*"[^>]*>([\s\S]*?)(?=<div class="video-format|<\/div>\s*<\/div>\s*<div class="my-4)/gi;
-  let m;
-  while ((m = rx.exec(seg))) {
-    const block = m[1];
-    const hm = block.match(/video-format-header[^>]*>\s*([^<]+)/);
-    if (!hm) continue;
-    const fmt = hm[1].trim();
-    const locked = /fa-lock|openAuthModal|Unlock Free/.test(block);
-    const parts = [];
-    for (const a of block.matchAll(/<a[^>]*video-source-btn[^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/gi)) {
-      const q = a[1];
-      if (q === '#') { parts.push({ fmt, p: 1, href: detail }); continue; }
-      const pm = q.match(/[?&]p=(\d+)/);
-      if (pm) parts.push({ fmt, p: parseInt(pm[1], 10), href: HOST + htmlDecode(q) });
+  const seg = html.slice(i, end > i ? end : i + 20000);
+  const abs = (h) => {
+    if (!h || h === '#') return pageUrl;
+    const v = htmlDecode(h);
+    return /^https?:\/\//i.test(v) ? v : HOST + v;
+  };
+  const tabs = [];
+  const btns = [];
+  for (const m of seg.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const attrs = m[1];
+    const hm = attrs.match(/\bhref="([^"]*)"/i);
+    const href = hm ? hm[1] : '';
+    if (/role="tab"/i.test(attrs)) {
+      const fmt = stripTags(m[2]);
+      if (fmt) tabs.push({ fmt, href });
+    } else if (/video-source-btn/i.test(attrs)) {
+      const ds = (attrs.match(/data-source-btn="([^"]*)"/i) || [])[1] || '';
+      const label = stripTags(m[2]);
+      const p = parseInt((ds.match(/(\d+)/) || [])[1] || (label.match(/(\d+)/) || [])[1] || '1', 10) || 1;
+      btns.push({ p, href });
     }
-    if (locked || !parts.length) {
-      const n = (block.match(/video-source-btn/g) || []).length || 1;
-      for (let p = 1; p <= n; p++) parts.push({ fmt, p, href: `${detail}?type=${fmt.toUpperCase()}&p=${p}`, locked: true });
-    }
-    fmts.push(...parts);
   }
-  return fmts;
+  const active = tabs.find(t => !t.href || t.href === '#') || tabs[0] || { fmt: 'HD', href: '#' };
+  const fmt = active.fmt || 'HD';
+  const sources = [];
+  if (btns.length) {
+    for (const b of btns) sources.push({ fmt, p: b.p, href: abs(b.href) });
+  } else if (/id="video-player"[^>]*data-id="([^"]+)"/.test(html)) {
+    sources.push({ fmt, p: 1, href: pageUrl });
+  }
+  const otherTabs = tabs
+    .filter(t => t !== active && t.href && t.href !== '#')
+    .map(t => abs(t.href));
+  return { sources, otherTabs };
 }
 
 export async function streams(id, cookie = '') {
@@ -231,17 +249,34 @@ export async function resolveStreams(id, cookie = '') {
   const detail = detailUrlOf(id);
   const html = await fetchHtml(detail, 'video-source-list', 2, 15000, cookie);
   if (!html) return [];
-  const sources = parseSources(html, detail);
-  if (!sources.length) return [];
-  const dedup = new Map();
-  for (const s of sources) {
-    if (!dedup.has(s.href)) dedup.set(s.href, s);
+  const pages = new Map([[detail, html]]);
+  const list = [];
+  const seen = new Set();
+  const addFromPage = (pageHtml, pageUrl) => {
+    const { sources, otherTabs } = parsePageSources(pageHtml, pageUrl);
+    for (const s of sources) {
+      const key = `${s.fmt}|${s.p}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(s);
+    }
+    return otherTabs;
+  };
+  const otherTabs = addFromPage(html, detail);
+  // Các tab format khác (FullHD / Uncensored) không nằm trong trang mặc định → mở 1 trang mỗi tab.
+  for (const u of otherTabs.slice(0, 4)) {
+    if (list.length >= 12) break;
+    const p = await fetchHtml(u, 'video-source-list', 1, 12000, cookie);
+    if (p) {
+      pages.set(u, p);
+      addFromPage(p, u);
+    }
   }
-  const list = [...dedup.values()].slice(0, 8);
+  if (!list.length) return [];
   const out = [];
-  await Promise.all(list.map(async (s) => {
+  await Promise.all(list.slice(0, 12).map(async (s) => {
     try {
-      const page = s.href === detail ? html : await fetchHtml(s.href, 'video-source-list', 1, 12000, cookie);
+      const page = pages.get(s.href) || await fetchHtml(s.href, 'video-source-list', 1, 12000, cookie);
       if (!page) return;
       const dm = page.match(/id="video-player"[^>]*data-id="([^"]+)"/);
       if (!dm || !dm[1]) return;
