@@ -136,7 +136,15 @@ function epNumber(ep) {
   return m ? parseInt(m[1], 10) : 0;
 }
 
+function seasonOf(movie) {
+  const s = `${(movie && movie.name) || ''} ${(movie && movie.origin_name) || ''}`;
+  const m = s.match(/(?:phần|phan|season|mùa)\s*0*(\d+)/i);
+  return m ? parseInt(m[1], 10) : null;
+}
+
 // Tìm phim VsMov khớp id IMDb: ưu tiên khớp imdb.id trong kết quả search, fallback tên+năm.
+// Phim bộ VsMov tách mùa thành entry riêng (cùng imdb id, tên có "Phần N"/"Season N")
+// → với series phải chọn entry đúng mùa Nuvio yêu cầu.
 async function resolveDetail({ type, ttId, season, episode }) {
   const meta = await cinemetaMeta(type, ttId);
   const titles = [];
@@ -147,6 +155,7 @@ async function resolveDetail({ type, ttId, season, episode }) {
   if (!titles.length) return null;
   const year = parseInt(String((meta && (meta.year || meta.releaseInfo)) || '').slice(0, 4), 10) || 0;
   const wantSeries = type === 'series';
+  const sNum = season || 1;
 
   const tried = new Set();
   const candidates = [];
@@ -164,21 +173,35 @@ async function resolveDetail({ type, ttId, season, episode }) {
   const titleNorms = new Set(titles.map(norm).filter(Boolean));
   const yearOk = (y) => !year || !Number(y) || Math.abs(Number(y) - year) <= 1;
   const nameOk = (x) => titleNorms.has(norm(x.name)) || titleNorms.has(norm(x.origin_name));
-  const byName = candidates.filter(x => nameOk(x) && yearOk(x.year));
-  // Không khớp imdb/tên+năm thì KHÔNG lấy bừa ứng viên khác (tránh Dune 2021 → Dune 2026 CAM).
-  const ordered = [...byImdb, ...byName.filter(x => !byImdb.includes(x))];
+  // Series: năm trên entry VsMov là năm phát sóng mùa (khác năm bắt đầu series) → không lọc năm.
+  const byName = candidates.filter(x => nameOk(x) && (wantSeries || yearOk(x.year)));
+  // Không khớp imdb/tên(+năm) thì KHÔNG lấy bừa ứng viên khác (tránh Dune 2021 → Dune 2026 CAM).
+  let ordered = [...byImdb, ...byName.filter(x => !byImdb.includes(x))];
+  if (wantSeries) {
+    ordered = ordered.filter(x => {
+      const s = seasonOf(x);
+      return s === null || s === sNum;
+    });
+  }
   if (!ordered.length) return null;
 
-  for (const item of ordered.slice(0, 6)) {
+  for (const item of ordered.slice(0, 8)) {
     const detail = await detailApi(item.slug);
     if (!detail || !detail.movie || !Array.isArray(detail.episodes) || !detail.episodes.length) continue;
     const m = detail.movie;
     const isSeries = String(m.type || '').toLowerCase() === 'series';
     if (isSeries !== wantSeries) continue;
     const detailImdb = String((m.imdb && m.imdb.id) || '').toLowerCase();
-    const exact = detailImdb ? detailImdb === ttId.toLowerCase() : (nameOk(m) && yearOk(m.year));
+    let exact;
+    if (detailImdb) exact = detailImdb === ttId.toLowerCase();
+    else if (wantSeries) exact = nameOk(m);
+    else exact = nameOk(m) && yearOk(m.year);
     if (!exact) continue;
-    return detail;
+    if (wantSeries) {
+      const ds = seasonOf(m);
+      if (ds !== null && ds !== sNum) continue;
+    }
+    return { detail, seasonEntry: wantSeries && seasonOf(m) === sNum };
   }
   return null;
 }
@@ -193,8 +216,9 @@ function parseId(id) {
 export async function streams({ type, id, base }) {
   const p = parseId(id);
   if (!p) return [];
-  const detail = await resolveDetail({ type, ttId: p.ttId, season: p.season, episode: p.episode });
-  if (!detail) return [];
+  const res = await resolveDetail({ type, ttId: p.ttId, season: p.season, episode: p.episode });
+  if (!res) return [];
+  const { detail, seasonEntry } = res;
   const movie = detail.movie || {};
   const servers = (detail.episodes || []).map((s, i) => ({
     name: cleanName(s && s.server_name) || `Server ${i + 1}`,
@@ -225,7 +249,7 @@ export async function streams({ type, id, base }) {
     const hasSeason = eps.some(e => Number(e.season_number) > 0);
     let list = eps;
     if (hasSeason) list = list.filter(e => epSeason(e) === sNum);
-    else if (sNum !== 1) list = [];
+    else if (!seasonEntry && sNum !== 1) list = [];
     const ep = list.find(e => epNumber(e) === eNum) || (list.length === 1 && !epNumber(list[0]) ? list[0] : null);
     if (!ep) continue;
     out.push({
