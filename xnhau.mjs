@@ -1,9 +1,10 @@
 // XNhau scraper (port từ lampac Modules/Adult/XNhau cho Node)
 const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+// Site đổi domain liên tục — đưa host đang sống lên đầu (đồng bộ lampac XNhau).
 const HOSTS = [
-  'https://xnhau.uno', 'https://xnhauvn.com', 'https://xnhau.nz', 'https://xnhau.pink',
-  'https://xnhau.meme', 'https://xnhau.limo', 'https://xnhau.free', 'https://xnhau.pub',
-  'https://xnhau.band', 'https://xnhau.plus'
+  'https://xnhauvn.net', 'https://xnhau.tax', 'https://xnhau.uno',
+  'https://xnhau.plus', 'https://xnhau.pub', 'https://xnhau.pink',
+  'https://xnhauvn.com', 'https://xnhau.nz', 'https://xnhau.moda'
 ];
 
 let hostCache = { host: null, at: 0 };
@@ -24,29 +25,32 @@ function relayUrl(url) {
   } catch { return url; }
 }
 
-export async function fetchText(url, cookie = '') {
+export async function fetchText(url, cookie = '', timeout = 12000, allowDirect = true) {
+  let origin = 'https://xnhauvn.net';
+  try { origin = new URL(url).origin; } catch (e) {}
   const headers = {
     'User-Agent': UA,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
-    'Referer': 'https://xnhau.uno/'
+    'Referer': origin + '/'
   };
   if (cookie) headers['Cookie'] = cookie;
-  let res = await fetch(relayUrl(url), { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
-  if (!res.ok) {
-    // 403/000 từ IP hiện tại → thử trực tiếp (khi gọi đã relay) rồi thử relay nếu chưa
-    try { const direct = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) }); if (direct.ok) res = direct; } catch (e) {}
+  let res = await fetch(relayUrl(url), { headers, redirect: 'follow', signal: AbortSignal.timeout(timeout) });
+  if (!res.ok && allowDirect) {
+    // 403/000 từ IP hiện tại → thử trực tiếp (khi chạy local có IP riêng)
+    try { const direct = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(timeout) }); if (direct.ok) res = direct; } catch (e) {}
   }
   if (!res.ok) throw new Error('http ' + res.status + ' ' + url);
   return { text: await res.text(), url: url };
 }
 
-// Tìm host hoạt động (đổi domain liên tục): thử danh sách, check HTML có card video
+// Tìm host hoạt động (đổi domain liên tục): chỉ probe qua relay, timeout ngắn để
+// không vượt 60s của Vercel function khi nhiều domain cũ đã chết.
 export async function resolveHost() {
   if (hostCache.host && Date.now() - hostCache.at < 30 * 60 * 1000) return hostCache.host;
   for (const h of HOSTS) {
     try {
-      const { text } = await fetchText(h + '/clip-sex-moi/');
+      const { text } = await fetchText(h + '/clip-sex-moi/', '', 8000, false);
       if (/\/video\/\d+\//.test(text)) {
         hostCache = { host: h, at: Date.now() };
         return h;

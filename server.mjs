@@ -219,14 +219,14 @@ async function handlePm(req, res, url) {
   if (req.headers['range']) headers['Range'] = req.headers['range'];
   if (ref) headers['Referer'] = ref;
   else if (/maxstream/i.test(new URL(target).hostname)) headers['Referer'] = 'https://maxstream.org/';
-  let up = await upstreamRequest(target, headers, 20000, 0);
+  let up = await upstreamRequest(target, headers, 20000, 5);
   if (!up) { res.statusCode = 502; return res.end('upstream error'); }
   // CDN chặn IP Vercel (403) → thử qua relay worker (egress Cloudflare) rồi mới bỏ.
   if (up.status === 403 || up.status === 404) {
     try {
       const tu = new URL(target);
       const rel = `https://xn-relay.nguyenquocngu7863.workers.dev/${tu.hostname}${tu.pathname}${tu.search}`;
-      const up2 = await upstreamRequest(rel, headers, 20000, 0);
+      const up2 = await upstreamRequest(rel, headers, 20000, 5);
       if (up2 && up2.status >= 200 && up2.status < 400) { up.stream.resume(); up = up2; }
       else if (up2) up2.stream.resume();
     } catch (e) {}
@@ -485,10 +485,14 @@ async function handleStream(res, req, url, type, idRaw) {
   const real = id.startsWith('xnhau:') ? id.slice(6) : id;
   const { html: pageHtml, host } = await getDetail(real, cookie);
   const streams = parseStreams(pageHtml, host);
+  const protoNow = req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http');
+  const origin = `${protoNow}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
+  // get_file/:token đính IP của relay → bọc qua /pm để function fetch (có fallback relay)
+  // rồi pipe về client, tránh 403 khi Nuvio tải trực tiếp từ IP khác.
   const out = streams.map(s => ({
     name: 'xNhau',
     title: s.label || 'Video',
-    url: s.url,
+    url: pmLink(origin, s.url, host),
     behaviorHints: { filename: 'video.mp4' }
   }));
   json(res, { streams: out }, 200, 120);
