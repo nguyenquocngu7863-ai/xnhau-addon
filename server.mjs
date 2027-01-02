@@ -5,6 +5,9 @@ import { resolveHost, parseList, buildUri, parseStreams, getDetail, fetchText, h
 import * as jg from './javguru.mjs';
 import * as jq from './javquick.mjs';
 import * as vs from './vsmov.mjs';
+import { LOGO_PNG_B64 } from './logo.mjs';
+
+const LOGO_BUF = Buffer.from(LOGO_PNG_B64, 'base64');
 
 const ADDON_ID = 'com.lampac.nuvio';
 const CATALOG_ID = 'xnhau';
@@ -57,8 +60,8 @@ function manifest() {
     id: ADDON_ID,
     version: '1.0.0',
     name: 'Lampac',
-    description: 'xNhau + JavGuru + JavQuick — phim sex cho Nuvio',
-    logo: '',
+    description: 'xNhau + JavGuru + JavQuick + VsMov — phim cho Nuvio',
+    logo: 'https://xnhau-addon.vercel.app/logo.png',
     types: ['movie', 'series'],
     idPrefixes: ['xnhau:', 'jg:', 'jq:', 'tt'],
     resources: [
@@ -127,7 +130,7 @@ function configurePage(req, url) {
 <style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:680px;margin:24px auto;padding:0 16px}
 input,textarea,button{width:100%;padding:10px;margin:8px 0;box-sizing:border-box;background:#222;color:#eee;border:1px solid #444;border-radius:8px}
 button{background:#e91e63;border:none;font-weight:700} code{word-break:break-all;color:#9ee}</style></head>
-<body><h1>Cấu hình xNhau addon</h1>
+<body><h1 style="display:flex;align-items:center;gap:12px"><img src="/logo.png" alt="" width="48" height="48" style="border-radius:12px">Cấu hình xNhau addon</h1>
 <p>Dán cookie để mở nội dung cần đăng nhập. Cookie chỉ đi từ addon → site, không lộ ra client.</p>
 <label>Cookie xNhau (tuỳ chọn)</label>
 <textarea id="c" rows="2" placeholder="PHPSESSID=...; kt_tcookie=1">${esc(cookie)}</textarea>
@@ -511,6 +514,13 @@ export default async function handler(req, res) {
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
     if (path === '/manifest.json') return json(res, manifest(), 200, 600);
+    if (path === '/logo.png') {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.end(LOGO_BUF);
+    }
     if (path === '/configure' || path === '/') return html(res, configurePage(req, url), 200);
     if (path === '/pm' || path.startsWith('/pm/')) return await handlePm(req, res, url);
     if (path === '/jqp' || path.startsWith('/jqp/')) return await jq.handleJqp(req, res, url);
